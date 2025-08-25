@@ -1,0 +1,542 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>Vesper — Details (Audio / GPS / IMU / Prox)</title>
+
+  <!-- UI / charts / maps -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+  <!-- project helpers (idbGet, parseCSV, escapeHtml) -->
+  <script src="common.js"></script>
+
+  <style>
+    #map { width:100%; height:340px; border-radius:8px; }
+    .legend-dot { display:inline-block; width:10px; height:10px; border-radius:9999px; margin-right:6px; vertical-align:middle; }
+    .small-meta { font-size:0.85rem; color:#64748b; }
+    .file-toggle { cursor:pointer; }
+    .loading-dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:#94a3b8; animation: blink 1s infinite; margin-right:8px; }
+    @keyframes blink { 0% { opacity:1 } 50% { opacity:0.2 } 100% { opacity:1 } }
+    /* keep prox table below IMU and scrollable */
+    .prox-table-wrap { max-height: 720px; overflow:auto; }
+  </style>
+</head>
+<body class="bg-slate-50 min-h-screen">
+<header class="bg-white p-4 flex items-center justify-between shadow">
+  <div>
+    <a href="page1.html" class="font-semibold">Page 1 - Catta CSV</a>
+    <a href="page2.html" class="ml-4 text-sm text-slate-500">Page 2 - Data Folder</a>
+    <a href="page3.html" class="ml-4 text-sm text-slate-500">Page 3 - Timestamp</a>
+  </div>
+</header>
+
+<main class="p-6 max-w-7xl mx-auto space-y-6">
+  <h1 class="text-2xl font-bold">Record Details</h1>
+
+  <div id="statusLine" class="text-sm text-slate-600">Initializing…</div>
+
+  <!-- TOP: two-column layout for Audio (left) and GPS (right) -->
+  <section class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+    <!-- Audio card (left) -->
+    <div id="audioCard" class="bg-white rounded shadow p-4">
+      <div class="flex items-center justify-between">
+        <h2 class="font-semibold">Audio (aud)</h2>
+        <div id="audioMeta" class="small-meta">—</div>
+      </div>
+      <div id="audioList" class="space-y-3 mt-3">
+        <!-- audio players appended here -->
+        <div id="audioLoading" class="text-xs text-slate-500"><span class="loading-dot"></span>Loading audio files…</div>
+      </div>
+    </div>
+
+    <!-- GPS card (right) -->
+    <div id="gpsCard" class="bg-white rounded shadow p-4">
+      <div class="flex items-center justify-between">
+        <h2 class="font-semibold">GPS Tracks (gps)</h2>
+        <div id="gpsMeta" class="small-meta">—</div>
+      </div>
+
+      <div id="map" class="mt-3"></div>
+
+      <div id="gpsLegend" class="mt-3 text-xs text-slate-600 space-y-2">
+        <div><span class="legend-dot" style="background:#16a34a"></span>Slow</div>
+        <div><span class="legend-dot" style="background:#f59e0b"></span>Medium</div>
+        <div><span class="legend-dot" style="background:#ef4444"></span>Fast</div>
+        <div><span class="legend-dot" style="background:#6b7280"></span>No Fix</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- IMU graph: full width below the two cards -->
+  <section id="imuSection" class="bg-white rounded shadow p-4">
+    <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+      <div>
+        <h2 class="text-lg font-medium">IMU (combined)</h2>
+        <div id="imuSummary" class="small-meta mt-1">—</div>
+      </div>
+      <div class="flex items-center gap-2">
+        <input id="imuLimit" type="text" class="border rounded px-2 py-1 text-sm w-28" placeholder="2000 or all">
+        <button id="imuApply" class="px-3 py-1 bg-indigo-600 text-white rounded text-sm">Apply</button>
+        <button id="imuReset" class="px-3 py-1 bg-slate-100 text-slate-700 rounded text-sm">Reset</button>
+      </div>
+    </div>
+
+    <div class="overflow-y-auto max-h-[640px] mt-4">
+      <canvas id="imuChart" style="min-height:360px;"></canvas>
+    </div>
+  </section>
+
+  <!-- PROX (prox) below the IMU; long tables allowed and scrollable -->
+  <section id="proxSection" class="bg-white rounded shadow p-4">
+    <div class="flex items-center justify-between">
+      <h2 class="font-semibold">Proximity (prox)</h2>
+      <div id="proxMeta" class="small-meta">—</div>
+    </div>
+
+    <div id="proxContainer" class="space-y-4 mt-3 prox-table-wrap">
+      <div id="proxLoading" class="text-xs text-slate-500"><span class="loading-dot"></span>Loading prox files…</div>
+    </div>
+  </section>
+</main>
+
+<script>
+/* ---------------------------
+   Helper utilities & fallback
+   --------------------------- */
+function ensureCSVParser(text) {
+  if (typeof parseCSV === 'function') return parseCSV(text);
+  // very basic fallback: split lines and commas (doesn't handle quoted commas)
+  return text.trim().split(/\r?\n/).map(r => r.split(','));
+}
+function esc(s) { return (typeof escapeHtml === 'function') ? escapeHtml(s) : (''+s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;'); }
+function isNoFix(val) {
+  if (val == null) return false;
+  const s = String(val).trim().toLowerCase();
+  if (s === '0' || s === 'invalid' || s === 'no fix' || s === 'none' || s === 'nan' || s === 'null') return true;
+  const n = Number(s);
+  return Number.isFinite(n) && n === 0;
+}
+function colorForSpeed(spd) {
+  if (!Number.isFinite(spd)) return '#2563eb';
+  if (spd <= 5) return '#16a34a';
+  if (spd <= 15) return '#f59e0b';
+  return '#ef4444';
+}
+function createCard(title) {
+  const d = document.createElement('div'); d.className = 'bg-white rounded p-3'; d.innerHTML = `<div class="font-semibold">${esc(title)}</div>`; return d;
+}
+
+/* Directory iteration helper (works with various FileSystemDirectoryHandle implementations) */
+async function getDirEntries(dirHandle) {
+  const out = [];
+  try {
+    for await (const [name, entry] of dirHandle.entries()) {
+      out.push({ name, entry });
+    }
+  } catch(e) {
+    try {
+      for await (const entry of dirHandle.values()) {
+        out.push({ name: entry.name, entry });
+      }
+    } catch(e2) { /* ignore */ }
+  }
+  return out;
+}
+
+/* ---------------------------
+   Global state
+   --------------------------- */
+let map = null;
+let gpsLayerGroups = []; // { name, group, count }
+let imuChart = null;
+let imuData = []; // [[ax,ay,az], ...]
+let imuFilesCount = 0;
+
+/* ---------------------------
+   Rendering: Audio (all files)
+   --------------------------- */
+async function renderAudio(audHandle) {
+  const listEl = document.getElementById('audioList');
+  const metaEl = document.getElementById('audioMeta');
+  listEl.innerHTML = '<div id="audioLoading" class="text-xs text-slate-500"><span class="loading-dot"></span> Loading audio files…</div>';
+  let count = 0;
+  const entries = await getDirEntries(audHandle);
+  listEl.innerHTML = ''; // clear loading
+  for (const { name, entry } of entries) {
+    if (entry.kind !== 'file') continue;
+    // Accept common audio extensions
+    if (!/\.(wav|mp3|ogg|m4a|webm)$/i.test(name)) continue;
+    try {
+      const f = await entry.getFile();
+      const wrap = document.createElement('div'); wrap.className = 'border rounded p-2';
+      wrap.innerHTML = `<div class="text-xs text-slate-600 mb-1">${esc(name)} — ${(f.size/1024/1024).toFixed(2)} MB</div>`;
+      const audio = document.createElement('audio'); audio.controls = true; audio.className = 'w-full';
+      audio.src = URL.createObjectURL(f);
+      // Add lock/unlock behavior for precise crop not included here – this just lists audio
+      wrap.appendChild(audio);
+      listEl.appendChild(wrap);
+      count++;
+    } catch(e) {
+      console.warn('audio read failed', name, e);
+    }
+  }
+  metaEl.textContent = count ? `${count} file(s)` : 'No audio files';
+}
+
+/* ---------------------------
+   Rendering: GPS (all CSVs into one map)
+   --------------------------- */
+async function renderGPS(gpsHandle) {
+  // initialize map once
+  const mapEl = document.getElementById('map');
+  document.getElementById('gpsMeta').textContent = 'Loading…';
+  document.getElementById('gpsLegend').innerHTML = '';
+
+  if (!map) {
+    map = L.map(mapEl, { preferCanvas: true }).setView([0,0],2);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '&copy; OpenStreetMap' }).addTo(map);
+  } else {
+    // remove previous layer groups
+    gpsLayerGroups.forEach(g => { try { map.removeLayer(g.group); } catch(e){} });
+    gpsLayerGroups = [];
+    document.getElementById('gpsLegend').innerHTML = '';
+  }
+
+  const entries = await getDirEntries(gpsHandle);
+  let totalPts = 0;
+  let fileCount = 0;
+
+  for (const { name, entry } of entries) {
+    if (entry.kind !== 'file' || !/\.csv$/i.test(name)) continue;
+    try {
+      const f = await entry.getFile();
+      const txt = await f.text();
+      const rows = ensureCSVParser(txt);
+      if (!rows || rows.length < 2) continue;
+      const hdr = rows[0].map(h => (h||'').toString());
+      const data = rows.slice(1);
+      const latIdx = hdr.findIndex(h => /lat/i.test(h));
+      const lonIdx = hdr.findIndex(h => /lon|lng|long/i.test(h));
+      let spdIdx = hdr.findIndex(h => /speed|kph|kmh|velocity|vel/i.test(h));
+      if (spdIdx === -1) spdIdx = null;
+      let fixIdx = hdr.findIndex(h => /fix|status|quality/i.test(h));
+      if (fixIdx === -1) fixIdx = null;
+      let tsIdx = hdr.findIndex(h => /time|timestamp|date/i.test(h));
+      if (tsIdx === -1) tsIdx = null;
+
+      const pts = [];
+      const nofixPts = [];
+      for (let i=0;i<data.length;i++) {
+        const r = data[i];
+        const lat = parseFloat(r[latIdx]), lon = parseFloat(r[lonIdx]);
+        if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+        const spd = spdIdx != null ? parseFloat(r[spdIdx]) : NaN;
+        const nf = fixIdx != null ? isNoFix(r[fixIdx]) : false;
+        const ts = tsIdx!=null ? r[tsIdx] : '';
+        pts.push({ lat, lon, spd, nf, ts });
+        if (nf) nofixPts.push([lat, lon]);
+      }
+      if (!pts.length) continue;
+
+      // choose a color for the file (cycling palette)
+      fileCount++;
+      const palette = ['#ef4444','#f97316','#f59e0b','#facc15','#84cc16','#16a34a','#06b6d4','#3b82f6','#6366f1','#8b5cf6','#ec4899','#db2777'];
+      const baseColor = palette[(fileCount-1) % palette.length];
+
+      // create a layer group consisting of many polylines (segments)
+      const segments = [];
+      for (let i=1;i<pts.length;i++) {
+        const a = pts[i-1], b = pts[i];
+        const segColor = Number.isFinite(b.spd) ? colorForSpeed(b.spd) : baseColor;
+        const seg = L.polyline([[a.lat,a.lon],[b.lat,b.lon]], { color: segColor, weight: 3, opacity: 0.9 });
+        segments.push(seg);
+      }
+      const group = L.layerGroup(segments);
+      group.addTo(map);
+      // nofix markers group
+      const nofixGroup = L.layerGroup(nofixPts.map(p => L.circleMarker(p, { radius:3, color:'#6b7280', fillColor:'#6b7280', fillOpacity:1 })));
+      nofixGroup.addTo(map);
+
+      gpsLayerGroups.push({ name, group, nofixGroup, count: pts.length });
+      totalPts += pts.length;
+
+      // legend item with toggle
+      const legendRow = document.createElement('div');
+      legendRow.className = 'flex items-center gap-3';
+      const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = true; cb.className='file-toggle';
+      cb.addEventListener('change', () => {
+        if (cb.checked) { group.addTo(map); nofixGroup.addTo(map); } else { map.removeLayer(group); map.removeLayer(nofixGroup); }
+      });
+      const dot = document.createElement('span'); dot.className='legend-dot'; dot.style.background = baseColor;
+      const label = document.createElement('div'); label.className = 'text-xs text-slate-700'; label.innerHTML = `${esc(name)} — ${pts.length} pts`;
+      legendRow.appendChild(cb); legendRow.appendChild(dot); legendRow.appendChild(label);
+      document.getElementById('gpsLegend').appendChild(legendRow);
+
+    } catch(err) {
+      console.warn('GPS file error', name, err);
+    }
+  } // end files loop
+
+  if (gpsLayerGroups.length) {
+    // compute overall bounds
+    const allLatLngs = [];
+    gpsLayerGroups.forEach(g => {
+      try {
+        g.group.getLayers().forEach(pl => {
+          const latlngs = pl.getLatLngs();
+          latlngs.forEach(ll => allLatLngs.push(ll));
+        });
+      } catch(e){}
+    });
+    if (allLatLngs.length) {
+      const bounds = L.latLngBounds(allLatLngs.flat());
+      map.fitBounds(bounds, { padding:[20,20] });
+    }
+  }
+
+  document.getElementById('gpsMeta').textContent = gpsLayerGroups.length ? `Loaded ${totalPts.toLocaleString()} pts from ${gpsLayerGroups.length} file(s)` : 'No GPS CSVs found';
+}
+
+/* ---------------------------
+   PROX: show meaning files and all prox CSVs (below IMU)
+   - meaning/reference files are shown first
+   - each data CSV gets a scrollable table; long tables are limited initially (e.g., 200 rows) with a "show more" toggle
+   --------------------------- */
+async function renderProx(proxHandle) {
+  const container = document.getElementById('proxContainer');
+  const meta = document.getElementById('proxMeta');
+  container.innerHTML = '<div id="proxLoading" class="text-xs text-slate-500"><span class="loading-dot"></span> Loading prox files…</div>';
+  const entries = await getDirEntries(proxHandle);
+  container.innerHTML = '';
+
+  const meaning = [];
+  const dataFiles = [];
+
+  for (const { name, entry } of entries) {
+    if (entry.kind !== 'file') continue;
+    if (/meaning|columnname|legend|readme/i.test(name)) meaning.push({ name, entry });
+    else if (/\.csv$/i.test(name)) dataFiles.push({ name, entry });
+  }
+
+  // show meaning/reference files
+  for (const it of meaning) {
+    try {
+      const f = await it.entry.getFile();
+      const txt = await f.text();
+      const rows = ensureCSVParser(txt);
+      const tbl = document.createElement('table'); tbl.className='min-w-full text-xs border';
+      tbl.innerHTML = `<thead class="bg-slate-100"><tr>${(rows[0]||[]).map(h=>`<th class="p-1">${esc(h)}</th>`).join('')}</tr></thead>
+        <tbody>${(rows.slice(1,200)).map(r=>`<tr>${r.map(c=>`<td class="p-1">${esc(c)}</td>`).join('')}</tr>`).join('')}</tbody>`;
+      const box = document.createElement('div'); box.className='border rounded p-3';
+      box.innerHTML = `<div class="text-sm font-medium mb-2">${esc(it.name)} (definitions)</div>`;
+      box.appendChild(tbl);
+      container.appendChild(box);
+    } catch(e) { console.warn('prox meaning read', it.name, e); }
+  }
+
+  // show data CSVs (each with limited preview + show more)
+  for (const it of dataFiles) {
+    try {
+      const f = await it.entry.getFile();
+      const txt = await f.text();
+      const rows = ensureCSVParser(txt);
+      if (!rows || rows.length < 1) continue;
+      const previewLimit = 200;
+      const box = document.createElement('div'); box.className='border rounded p-3';
+      const header = document.createElement('div'); header.className='flex items-center justify-between mb-2';
+      header.innerHTML = `<div class="text-sm font-medium">${esc(it.name)} — ${rows.length-1} rows</div>`;
+      const controls = document.createElement('div'); controls.className='flex items-center gap-2';
+      const showBtn = document.createElement('button'); showBtn.className='px-2 py-1 bg-slate-100 rounded text-xs'; showBtn.textContent = 'Show more';
+      controls.appendChild(showBtn);
+      header.appendChild(controls);
+      box.appendChild(header);
+
+      const tableWrap = document.createElement('div'); tableWrap.className='overflow-auto max-h-96 border';
+      const table = document.createElement('table'); table.className='min-w-full text-xs';
+      // build head + first N rows
+      table.innerHTML = `<thead class="bg-slate-100"><tr>${(rows[0]||[]).map(h=>`<th class="p-1">${esc(h)}</th>`).join('')}</tr></thead>
+        <tbody>${(rows.slice(1, Math.min(rows.length, previewLimit+1))).map(r=>`<tr>${r.map(c=>`<td class="p-1">${esc(c)}</td>`).join('')}</tr>`).join('')}</tbody>`;
+      tableWrap.appendChild(table);
+      box.appendChild(tableWrap);
+      let expanded = false;
+      showBtn.addEventListener('click', () => {
+        if (!expanded) {
+          // show all rows (be careful for extremely large files)
+          table.querySelector('tbody').innerHTML = rows.slice(1).map(r=>`<tr>${r.map(c=>`<td class="p-1">${esc(c)}</td>`).join('')}</tr>`).join('');
+          showBtn.textContent = 'Show less';
+          expanded = true;
+        } else {
+          table.querySelector('tbody').innerHTML = rows.slice(1, previewLimit+1).map(r=>`<tr>${r.map(c=>`<td class="p-1">${esc(c)}</td>`).join('')}</tr>`).join('');
+          showBtn.textContent = 'Show more';
+          expanded = false;
+        }
+      });
+
+      container.appendChild(box);
+    } catch(e) {
+      console.warn('prox data read error', it.name, e);
+    }
+  }
+
+  meta.textContent = `${dataFiles.length} data file(s), ${meaning.length} definition file(s)`;
+}
+
+/* ---------------------------
+   IMU: combine ALL IMU CSVs and plotting control
+   - combine all IMU files into imuData (ax,ay,az)
+   - expose sampling control via IMU input
+   --------------------------- */
+async function loadAllIMU(imuHandle) {
+  imuData = [];
+  imuFilesCount = 0;
+  document.getElementById('imuSummary').textContent = 'Loading…';
+
+  const entries = await getDirEntries(imuHandle);
+  for (const { name, entry } of entries) {
+    if (entry.kind !== 'file' || !/\.csv$/i.test(name)) continue;
+    try {
+      const f = await entry.getFile();
+      const txt = await f.text();
+      const rows = ensureCSVParser(txt);
+      if (!rows || rows.length < 2) continue;
+      imuFilesCount++;
+      // try detect columns
+      let axIdx = 1, ayIdx = 2, azIdx = 3, startRow = 1;
+      if (rows[0] && rows[0].length > 0) {
+        const hdr = rows[0].map(h => (h||'').toString());
+        const candX = hdr.findIndex(h => /(accel.*x|ax|accx)/i.test(h));
+        const candY = hdr.findIndex(h => /(accel.*y|ay|accy)/i.test(h));
+        const candZ = hdr.findIndex(h => /(accel.*z|az|accz)/i.test(h));
+        if (candX > -1 && candY > -1 && candZ > -1) { axIdx=candX; ayIdx=candY; azIdx=candZ; }
+      }
+      for (let i=startRow;i<rows.length;i++) {
+        const r = rows[i];
+        const x = Number(r[axIdx]), y = Number(r[ayIdx]), z = Number(r[azIdx]);
+        if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) imuData.push([x,y,z]);
+      }
+    } catch(e) { console.warn('IMU read err', name, e); }
+  }
+
+  document.getElementById('imuSummary').textContent = imuData.length ? `Loaded ${imuData.length.toLocaleString()} rows from ${imuFilesCount} file(s)` : 'No IMU data';
+  // default plot (2000)
+  plotIMU(2000);
+}
+
+function plotIMU(limit) {
+  const ctx = document.getElementById('imuChart').getContext('2d');
+  if (!imuData.length) {
+    if (imuChart) { imuChart.destroy(); imuChart = null; }
+    return;
+  }
+
+  let target = imuData.length;
+  if (typeof limit === 'string') {
+    if (limit.toLowerCase() === 'all') { target = imuData.length; }
+    else {
+      const n = parseInt(limit, 10);
+      if (Number.isFinite(n) && n>0) target = Math.min(n, imuData.length);
+    }
+  } else if (Number.isFinite(limit) && limit>0) {
+    target = Math.min(limit, imuData.length);
+  }
+
+  const step = Math.max(1, Math.floor(imuData.length / target));
+  const labels = [], ax = [], ay = [], az = [];
+  for (let i=0;i<imuData.length;i+=step) {
+    labels.push(i);
+    ax.push(imuData[i][0]);
+    ay.push(imuData[i][1]);
+    az.push(imuData[i][2]);
+  }
+
+  if (imuChart) imuChart.destroy();
+  imuChart = new Chart(ctx, {
+    type: 'line',
+    data: {
+      labels,
+      datasets: [
+        { label:'AccelX', data:ax, borderColor:'red', borderWidth:1, pointRadius:0 },
+        { label:'AccelY', data:ay, borderColor:'green', borderWidth:1, pointRadius:0 },
+        { label:'AccelZ', data:az, borderColor:'blue', borderWidth:1, pointRadius:0 }
+      ]
+    },
+    options: {
+      animation:false,
+      responsive:true,
+      maintainAspectRatio:false,
+      plugins: { legend: { position:'bottom' } },
+      scales: { x: { display:false } }
+    }
+  });
+}
+
+/* ---------------------------
+   Main flow: locate vesper folder (from tag param) and render all subfolders
+   --------------------------- */
+document.addEventListener('DOMContentLoaded', async () => {
+  const params = new URLSearchParams(location.search);
+  const tag = params.get('tag') || '';
+  if (!tag) { document.getElementById('statusLine').textContent = 'No tag found in URL (e.g. ?tag=vesper 1)'; return; }
+  const m = /vesper\s*(\d+)/i.exec(tag);
+  if (!m) { document.getElementById('statusLine').textContent = `Invalid tag: ${esc(tag)}`; return; }
+  const vesperName = 'vesper' + m[1];
+
+  // get Data Folder handle saved on Page 2
+  const dataHandle = await idbGet('dataFolderHandle');
+  if (!dataHandle) { document.getElementById('statusLine').textContent = 'No Data Folder selected (please do this on Page 2)'; return; }
+
+  // find vesperN inside data folder
+  document.getElementById('statusLine').textContent = `Searching for ${vesperName} inside Data Folder…`;
+  const topEntries = await getDirEntries(dataHandle);
+  let vesperFolder = null;
+  for (const { name, entry } of topEntries) {
+    if (entry.kind === 'directory' && name.toLowerCase() === vesperName.toLowerCase()) { vesperFolder = entry; break; }
+  }
+  if (!vesperFolder) { document.getElementById('statusLine').textContent = `Folder ${vesperName} not found inside data folder.`; return; }
+
+  document.getElementById('statusLine').textContent = `Found ${vesperName}. Scanning subfolders…`;
+
+  const subEntries = await getDirEntries(vesperFolder);
+  // Track whether we got certain folders
+  let gotAud=false, gotGps=false, gotImu=false, gotProx=false;
+  for (const { name, entry } of subEntries) {
+    if (entry.kind !== 'directory') continue;
+    const n = name.toLowerCase();
+    if (n === 'aud') { gotAud = true; try { await renderAudio(entry); } catch(e){console.warn(e);} }
+    else if (n === 'gps') { gotGps = true; try { await renderGPS(entry); } catch(e){console.warn(e);} }
+    else if (n === 'imu') { gotImu = true; try { await loadAllIMU(entry); } catch(e){console.warn(e);} }
+    else if (n === 'prox') { gotProx = true; try { await renderProx(entry); } catch(e){console.warn(e);} }
+    else {
+      // show other folders simply
+      const c = createCard(name);
+      const list = document.createElement('div'); list.className = 'mt-2 text-xs text-slate-600';
+      const sub = await getDirEntries(entry);
+      if (!sub.length) list.textContent = 'Empty';
+      else sub.forEach(s => list.innerHTML += `<div>${esc(s.name)}</div>`);
+      c.appendChild(list); document.getElementById('cards').appendChild(c);
+    }
+  }
+
+  document.getElementById('statusLine').textContent = `Loaded ${vesperName} — subfolders: ${gotAud ? 'aud ' : ''}${gotGps ? 'gps ' : ''}${gotImu ? 'imu ' : ''}${gotProx ? 'prox' : ''}`;
+
+  // IMU controls
+  document.getElementById('imuApply').addEventListener('click', () => {
+    const v = (document.getElementById('imuLimit').value || '').trim();
+    if (!v) return plotIMU(2000);
+    if (v.toLowerCase() === 'all') return plotIMU('all');
+    const n = parseInt(v,10);
+    if (!Number.isFinite(n) || n <= 0) { alert('Enter a positive number or "all"'); return; }
+    plotIMU(n);
+  });
+  document.getElementById('imuReset').addEventListener('click', () => {
+    document.getElementById('imuLimit').value = '';
+    plotIMU(2000);
+  });
+});
+</script>
+</body>
+</html>

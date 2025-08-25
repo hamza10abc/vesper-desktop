@@ -1,0 +1,252 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Vesper — Page 3 (Timestamp)</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="common.js"></script>
+</head>
+<body class="bg-slate-50 min-h-screen">
+  <header class="bg-white p-4 flex justify-between items-center shadow">
+    <div>
+      <a href="page1.html" class="text-sm text-slate-500">Page1</a>
+      <a href="page2.html" class="ml-4 text-sm text-slate-500">Page2</a>
+      <span class="ml-4 font-semibold">Page3 - Timestamp</span>
+    </div>
+  </header>
+
+  <main class="p-6 max-w-5xl mx-auto">
+    <div class="bg-white p-6 rounded shadow">
+      <h2 class="text-lg font-medium mb-3">Locate File & Preview Records</h2>
+
+      <!-- Manual Record Entry -->
+      <div class="grid grid-cols-1 md:grid-cols-4 gap-3">
+        <input id="filename" placeholder="FileName (exact)" class="p-2 border rounded" />
+        <input id="start" placeholder="StartTime (MM:SS or HH:MM:SS)" class="p-2 border rounded" />
+        <input id="end" placeholder="EndTime (MM:SS or HH:MM:SS)" class="p-2 border rounded" />
+        <button id="addBtn" class="px-4 py-2 bg-indigo-600 text-white rounded">Add Record</button>
+      </div>
+
+      <!-- CSV Upload -->
+      <div class="mt-4 flex items-center gap-3">
+        <input type="file" id="csvFile" accept=".csv" class="p-2 border rounded" />
+        <button id="loadCsvBtn" class="px-4 py-2 bg-green-600 text-white rounded">Load CSV</button>
+      </div>
+
+      <!-- Records Container -->
+      <div id="recordsContainer" class="space-y-4 mt-6"></div>
+    </div>
+  </main>
+
+<script>
+/* Helpers */
+function formatSecondsToHMS(totalSeconds) {
+  if (!isFinite(totalSeconds)) return '00:00';
+  totalSeconds = Math.max(0, Math.floor(totalSeconds));
+  const h = Math.floor(totalSeconds / 3600);
+  const m = Math.floor((totalSeconds % 3600) / 60);
+  const s = totalSeconds % 60;
+  if (h > 0) return `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
+  return `${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
+}
+
+async function validateAndPreview(filename, start, end) {
+  const folderHandle = await getStoredDataFolderHandle();
+  if (!folderHandle) return { ok:false, message:"No data folder selected (Page 2)" };
+
+  const found = await findFileInHandle(folderHandle, filename);
+  if (!found) return { ok:false, message:"File not found in data folder" };
+
+  const fh = found.fileHandle;
+  const file = await fh.getFile();
+  const ext = (file.name.split('.').pop() || '').toLowerCase();
+
+  const startOffset = parseOffsetToSeconds(start);
+  const endOffset = parseOffsetToSeconds(end);
+  if (isNaN(startOffset) || isNaN(endOffset)) return { ok:false, message:"Invalid Start/End time format" };
+  if (startOffset >= endOffset) return { ok:false, message:"StartTime must be less than EndTime" };
+
+  // --- Audio ---
+  // --- AUDIO (drop-in replacement for your audio branch) ---
+if (['wav','mp3','ogg','m4a','webm'].includes(ext)) {
+  return new Promise(resolve => {
+    const url = URL.createObjectURL(file);
+
+    // Build a preview container that holds the audio + controls
+    const container = document.createElement("div");
+    container.className = "space-y-2";
+
+    const audio = document.createElement("audio");
+    audio.controls = true;
+    audio.src = url;
+    audio.className = "w-full";
+    container.appendChild(audio);
+
+    // Controls: Lock toggle + Play Range button
+    const controls = document.createElement("div");
+    controls.className = "flex items-center gap-3 text-xs";
+    controls.innerHTML = `
+      <label class="inline-flex items-center gap-2">
+        <input type="checkbox" class="range-lock" checked>
+        <span>Lock to ${escapeHtml(formatSecondsToHMS(startOffset))} – ${escapeHtml(formatSecondsToHMS(endOffset))}</span>
+      </label>
+      <button type="button" class="play-range px-2 py-1 rounded bg-slate-800 text-white">Play range</button>
+      <span class="text-slate-500">Uncheck to play full file</span>
+    `;
+    container.appendChild(controls);
+
+    const lock = controls.querySelector(".range-lock");
+    const playBtn = controls.querySelector(".play-range");
+
+    const timeUpdateHandler = () => {
+      if (!lock.checked) return; // enforcement off
+      // Keep user inside the window while locked
+      if (audio.currentTime < startOffset) audio.currentTime = startOffset;
+      if (audio.currentTime >= endOffset - 0.05) audio.pause();
+    };
+
+    const applyLockHandlers = () => {
+      if (lock.checked) {
+        // (Re)attach enforcement
+        audio.addEventListener("timeupdate", timeUpdateHandler);
+        // If user is outside the window when locking, snap to start
+        if (audio.currentTime < startOffset || audio.currentTime > endOffset) {
+          audio.currentTime = startOffset;
+        }
+      } else {
+        // Remove enforcement so user can play anywhere
+        audio.removeEventListener("timeupdate", timeUpdateHandler);
+      }
+    };
+
+    audio.onloadedmetadata = () => {
+      const duration = audio.duration;
+      if (startOffset > duration || endOffset > duration) {
+        resolve({
+          ok: false,
+          message: `Invalid time range. Duration ${formatSecondsToHMS(duration)}`
+        });
+        return;
+      }
+
+      // Initialize in locked, cropped preview mode
+      audio.currentTime = startOffset;
+      applyLockHandlers();
+
+      // Button: play only the selected range
+      playBtn.addEventListener("click", () => {
+        audio.currentTime = startOffset;
+        audio.play();
+      });
+
+      // Toggle: (un)lock the crop
+      lock.addEventListener("change", applyLockHandlers);
+
+      resolve({
+        ok: true,
+        message: `Valid. ${formatSecondsToHMS(startOffset)} → ${formatSecondsToHMS(endOffset)} (Duration ${formatSecondsToHMS(duration)})`,
+        preview: container
+      });
+    };
+
+    audio.onerror = () => {
+      resolve({ ok: false, message: "Failed to load audio" });
+    };
+  });
+}
+
+  // --- CSV ---
+  else if (ext === 'csv' || ext === 'txt') {
+    const text = await file.text();
+    const rows = parseCSV(text);
+    if (!rows || rows.length < 2) return { ok:false, message:"CSV empty or invalid" };
+
+    const headers = rows[0];
+    const data = rows.slice(1);
+
+    // detect timestamp column
+    let tsCol = headers.findIndex(h=>/time|timestamp|date/i.test(h));
+    if (tsCol === -1) return { ok:false, message:"No timestamp column detected in CSV" };
+
+    // file start from filename
+    const fileStart = parseFilenameToDate(file.name);
+    if (!fileStart) return { ok:false, message:"Cannot parse timestamp from filename" };
+
+    const absStart = new Date(fileStart.getTime() + startOffset*1000);
+    const absEnd = new Date(fileStart.getTime() + endOffset*1000);
+
+    const filtered = data.filter(row => {
+      const v = row[tsCol];
+      const d = new Date(v);
+      return !isNaN(d) && d >= absStart && d <= absEnd;
+    });
+
+    if (!filtered.length) return { ok:false, message:"No rows within requested time window" };
+
+    // build preview table
+    const table = document.createElement("table");
+    table.className = "min-w-full text-xs border";
+    table.innerHTML = `
+      <thead><tr>${headers.map(h=>`<th class="border px-2 py-1">${escapeHtml(h)}</th>`).join("")}</tr></thead>
+      <tbody>${filtered.slice(0,50).map(r=>`<tr>${r.map(c=>`<td class="border px-2 py-1">${escapeHtml(c)}</td>`).join("")}</tr>`).join("")}</tbody>
+    `;
+
+    return { ok:true, message:`Valid. Showing ${filtered.length} rows inside window`, preview: table };
+  }
+
+  else {
+    return { ok:false, message:"Unsupported file type" };
+  }
+}
+
+async function addRecordCard(filename, start, end) {
+  const result = await validateAndPreview(filename, start, end);
+
+  const card = document.createElement("div");
+  card.className = `p-4 rounded shadow border ${result.ok ? "border-green-500 bg-green-50" : "border-red-500 bg-red-50"}`;
+
+  card.innerHTML = `
+    <div class="font-mono text-sm mb-2">FileName: ${escapeHtml(filename)}</div>
+    <div class="text-sm">StartTime: ${escapeHtml(start)} | EndTime: ${escapeHtml(end)}</div>
+    <div class="mt-1 font-medium ${result.ok ? "text-green-700" : "text-red-700"}">
+      Status: ${result.ok ? "✅ Valid" : "❌ Invalid"} – ${result.message}
+    </div>
+  `;
+
+  if (result.preview) {
+    const wrap = document.createElement("div");
+    wrap.className = "mt-3";
+    wrap.appendChild(result.preview);
+    card.appendChild(wrap);
+  }
+
+  document.getElementById("recordsContainer").appendChild(card);
+}
+
+/* Event Listeners */
+document.getElementById("addBtn").addEventListener("click", () => {
+  const fn = document.getElementById("filename").value.trim();
+  const st = document.getElementById("start").value.trim();
+  const et = document.getElementById("end").value.trim();
+  if (!fn || !st || !et) return alert("Fill all fields");
+  addRecordCard(fn, st, et);
+});
+
+document.getElementById("loadCsvBtn").addEventListener("click", async () => {
+  const fileInput = document.getElementById("csvFile");
+  if (!fileInput.files.length) return alert("Select a CSV file first");
+
+  const file = fileInput.files[0];
+  const text = await file.text();
+  const rows = parseCSV(text);
+  if (!rows || rows.length < 2) return alert("CSV empty");
+
+  rows.slice(1).forEach(r => {
+    const [fn, st, et] = r;
+    if (fn && st && et) addRecordCard(fn, st, et);
+  });
+});
+</script>
+</body>
+</html>

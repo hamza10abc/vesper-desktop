@@ -1,0 +1,98 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Vesper — Page 2 (Data Folder)</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="common.js"></script>
+</head>
+<body class="bg-slate-50 min-h-screen">
+  <header class="bg-white p-4 flex justify-between items-center shadow">
+    <div>
+      <a href="page1.html" class="text-sm text-slate-500">Page 1</a>
+      <span class="ml-4 font-semibold">Page 2 - Data Folder</span>
+      <a href="page3.html" class="ml-4 text-sm text-slate-500">Page 3</a>
+    </div>
+    <div>
+      <button id="confirmBtn" class="px-3 py-1 bg-green-600 text-white rounded hidden">Confirm & Continue</button>
+    </div>
+  </header>
+
+  <main class="p-6 max-w-5xl mx-auto">
+    <div class="bg-white p-6 rounded shadow">
+      <h2 class="text-lg font-medium mb-3">Select Data Folder (root that contains vesper folders)</h2>
+      <div class="flex gap-3">
+        <button id="pickFolder" class="px-4 py-2 bg-indigo-600 text-white rounded">Select Folder</button>
+        <div id="folderInfo" class="text-sm text-slate-600"></div>
+      </div>
+      <div id="treeWrap" class="mt-4 overflow-auto max-h-96 border rounded p-3 hidden bg-slate-50"></div>
+    </div>
+  </main>
+
+<script>
+document.addEventListener('DOMContentLoaded', async () => {
+  const pickBtn = document.getElementById('pickFolder');
+  const folderInfo = document.getElementById('folderInfo');
+  const treeWrap = document.getElementById('treeWrap');
+  const confirmBtn = document.getElementById('confirmBtn');
+
+  function renderTree(entries) {
+    const ul = document.createElement('ul'); ul.className = 'text-sm space-y-1';
+    for (const e of entries) {
+      const li = document.createElement('li');
+      const label = document.createElement('div'); label.className='flex items-center gap-2';
+      label.innerHTML = `<span class="mono text-xs">${escapeHtml(e.name)}</span> <span class="text-xs text-slate-400">(${e.kind})</span>`;
+      li.appendChild(label);
+      if (e.children && e.children.length) {
+        const sub = document.createElement('div'); sub.className='ml-4 mt-1 text-xs text-slate-600';
+        sub.innerHTML = e.children.map(c=>`<div>${escapeHtml(c.name)} <span class="text-xs text-slate-400">(${c.kind})</span></div>`).join('');
+        li.appendChild(sub);
+      }
+      ul.appendChild(li);
+    }
+    treeWrap.innerHTML = ''; treeWrap.appendChild(ul); treeWrap.classList.remove('hidden');
+  }
+
+  async function traverse(handle) {
+    const out = [];
+    for await (const [name, entry] of handle.entries()) {
+      const obj = { name, kind: entry.kind };
+      if (entry.kind === 'directory') {
+        const children = [];
+        for await (const [n2, h2] of entry.entries()) children.push({ name: n2, kind: h2.kind });
+        obj.children = children;
+      }
+      out.push(obj);
+    }
+    return out;
+  }
+
+  pickBtn.addEventListener('click', async () => {
+    if (!window.showDirectoryPicker) return alert('Use a Chromium-based browser for folder picker.');
+    try {
+      const dir = await window.showDirectoryPicker();
+      await idbPut('dataFolderHandle', dir);
+      folderInfo.textContent = dir.name;
+      const entries = await traverse(dir);
+      renderTree(entries);
+      confirmBtn.classList.remove('hidden');
+    } catch(e) { console.log('cancel', e); }
+  });
+
+  confirmBtn.addEventListener('click', () => window.location.href = 'page3.html');
+
+  // restore
+  const stored = await idbGet('dataFolderHandle');
+  if (stored) {
+    folderInfo.textContent = stored.name || 'data';
+    try {
+      const entries = await traverse(stored);
+      renderTree(entries);
+      confirmBtn.classList.remove('hidden');
+    } catch(e){ console.warn('restore traverse failed', e); }
+  }
+});
+</script>
+</body>
+</html>
