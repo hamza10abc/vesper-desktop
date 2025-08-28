@@ -54,7 +54,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     treeWrap.innerHTML = ''; treeWrap.appendChild(ul); treeWrap.classList.remove('hidden');
   }
 
-  async function traverse(handle) {
+  // Browser traversal (original logic)
+  async function traverseHandle(handle) {
     const out = [];
     for await (const [name, entry] of handle.entries()) {
       const obj = { name, kind: entry.kind };
@@ -68,30 +69,96 @@ document.addEventListener('DOMContentLoaded', async () => {
     return out;
   }
 
-  pickBtn.addEventListener('click', async () => {
-    if (!window.showDirectoryPicker) return alert('Use a Chromium-based browser for folder picker.');
+  // Helper to call Python API list_directory if available
+  async function listDirectoryViaApi(path) {
     try {
-      const dir = await window.showDirectoryPicker();
-      await idbPut('dataFolderHandle', dir);
-      folderInfo.textContent = dir.name;
-      const entries = await traverse(dir);
-      renderTree(entries);
-      confirmBtn.classList.remove('hidden');
-    } catch(e) { console.log('cancel', e); }
+      if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.list_directory === 'function') {
+        const res = await window.pywebview.api.list_directory(path);
+        if (res && res.ok && Array.isArray(res.entries)) return res.entries;
+      }
+    } catch(e) { console.warn('listDirectoryViaApi error', e); }
+    return null;
+  }
+
+  pickBtn.addEventListener('click', async () => {
+    // Desktop (pywebview) path: call Python API which writes app_config.json and returns real path
+    if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.select_data_folder === 'function') {
+      try {
+        const r = await window.pywebview.api.select_data_folder();
+        if (!r || !r.ok) {
+          if (r && r.reason) alert('Folder selection cancelled: ' + r.reason);
+          return;
+        }
+        // get the saved path
+        const current = await window.pywebview.api.get_data_folder();
+        const path = (current && current.data_folder) ? current.data_folder : r.path || '(unknown)';
+        folderInfo.textContent = path;
+        confirmBtn.classList.remove('hidden');
+
+        // try to get a directory listing from Python API (if implemented)
+        const entries = await listDirectoryViaApi(path);
+        if (entries) {
+          renderTree(entries);
+        } else {
+          // no listing available from Python; show the single path only
+          treeWrap.innerHTML = `<div class="text-xs text-slate-500">Selected: ${escapeHtml(path)}</div>`;
+          treeWrap.classList.remove('hidden');
+        }
+        return;
+      } catch (e) {
+        console.error('pywebview select error', e);
+        alert('Failed to open desktop folder picker (see console).');
+        return;
+      }
+    }
+
+    // Browser path: original showDirectoryPicker flow
+    if (window.showDirectoryPicker) {
+      try {
+        const dir = await window.showDirectoryPicker();
+        await idbPut('dataFolderHandle', dir);
+        folderInfo.textContent = dir.name;
+        const entries = await traverseHandle(dir);
+        renderTree(entries);
+        confirmBtn.classList.remove('hidden');
+      } catch(e) { console.log('cancel', e); }
+      return;
+    }
+
+    alert('Folder picker not available in this environment.');
   });
 
   confirmBtn.addEventListener('click', () => window.location.href = 'page3.html');
 
-  // restore
-  const stored = await idbGet('dataFolderHandle');
-  if (stored) {
-    folderInfo.textContent = stored.name || 'data';
-    try {
-      const entries = await traverse(stored);
-      renderTree(entries);
-      confirmBtn.classList.remove('hidden');
-    } catch(e){ console.warn('restore traverse failed', e); }
-  }
+  // Restore: try desktop config first, then browser IndexedDB handle
+  // Desktop: get_data_folder path (if set)
+  try {
+    if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.get_data_folder === 'function') {
+      const cfg = await window.pywebview.api.get_data_folder();
+      if (cfg && cfg.data_folder) {
+        folderInfo.textContent = cfg.data_folder;
+        confirmBtn.classList.remove('hidden');
+        // try listing via API
+        const entries = await listDirectoryViaApi(cfg.data_folder);
+        if (entries) renderTree(entries);
+        else treeWrap.innerHTML = `<div class="text-xs text-slate-500">Selected: ${escapeHtml(cfg.data_folder)}</div>`;
+        return;
+      }
+    }
+  } catch(e){ console.warn('restore from desktop config failed', e); }
+
+  // Browser IndexedDB restore fallback
+  try {
+    const stored = await idbGet('dataFolderHandle');
+    if (stored) {
+      folderInfo.textContent = stored.name || 'data';
+      try {
+        const entries = await traverseHandle(stored);
+        renderTree(entries);
+        confirmBtn.classList.remove('hidden');
+      } catch(e){ console.warn('restore traverse failed', e); }
+    }
+  } catch(e) { console.warn('idb restore error', e); }
 });
 </script>
 </body>

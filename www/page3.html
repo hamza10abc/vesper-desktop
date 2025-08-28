@@ -16,22 +16,35 @@
     </div>
   </header>
 
-  <main class="p-6 max-w-5xl mx-auto">
+  <main class="p-6 max-w-6xl mx-auto">
     <div class="bg-white p-6 rounded shadow">
       <h2 class="text-lg font-medium mb-3">Locate File & Preview Records</h2>
 
       <!-- Manual Record Entry -->
       <div class="grid grid-cols-1 md:grid-cols-4 gap-3">
-        <input id="filename" placeholder="FileName (exact)" class="p-2 border rounded" />
-        <input id="start" placeholder="StartTime (MM:SS or HH:MM:SS)" class="p-2 border rounded" />
-        <input id="end" placeholder="EndTime (MM:SS or HH:MM:SS)" class="p-2 border rounded" />
-        <button id="addBtn" class="px-4 py-2 bg-indigo-600 text-white rounded">Add Record</button>
+        <input id="filename" placeholder="FileName (exact or prefix; optional)" class="p-2 border rounded" />
+        <input id="startDate" type="date" class="p-2 border rounded" />
+        <input id="startTime" placeholder="StartTime (MM:SS or HH:MM:SS)" class="p-2 border rounded" />
+        <input id="endDate" type="date" class="p-2 border rounded" />
+      </div>
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-3 mt-3">
+        <input id="endTime" placeholder="EndTime (MM:SS or HH:MM:SS)" class="p-2 border rounded" />
+        <div class="flex gap-3">
+          <button id="addBtn" class="px-4 py-2 bg-indigo-600 text-white rounded">Add Record</button>
+          <button id="processAllBtn" class="px-4 py-2 bg-green-600 text-white rounded">Process All (queued)</button>
+          <button id="exportJobsBtn" class="px-4 py-2 bg-slate-100 text-slate-800 rounded">Export Jobs CSV</button>
+        </div>
       </div>
 
       <!-- CSV Upload -->
       <div class="mt-4 flex items-center gap-3">
         <input type="file" id="csvFile" accept=".csv" class="p-2 border rounded" />
-        <button id="loadCsvBtn" class="px-4 py-2 bg-green-600 text-white rounded">Load CSV</button>
+        <button id="loadCsvBtn" class="px-4 py-2 bg-yellow-600 text-white rounded">Load CSV (as jobs)</button>
+        <div id="csvHint" class="text-xs text-slate-500 ml-4">CSV columns: FileName,StartDate,StartTime,EndDate,EndTime</div>
+      </div>
+
+      <div class="mt-4">
+        <div id="jobsSummary" class="text-sm text-slate-600">No jobs added</div>
       </div>
 
       <!-- Records Container -->
@@ -40,213 +53,357 @@
   </main>
 
 <script>
-/* Helpers */
-function formatSecondsToHMS(totalSeconds) {
-  if (!isFinite(totalSeconds)) return '00:00';
-  totalSeconds = Math.max(0, Math.floor(totalSeconds));
-  const h = Math.floor(totalSeconds / 3600);
-  const m = Math.floor((totalSeconds % 3600) / 60);
-  const s = totalSeconds % 60;
-  if (h > 0) return `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
-  return `${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
+/* Page3 JS — uses pywebview API:
+   - start_process_time_range(payload) -> {ok:true, job_id}
+   - get_job_status(job_id) -> {ok, status, progress, messages, result}
+   - download_temp_file(temp_path) -> {ok, text}
+   - remove_temp_file(temp_path) -> {ok}
+*/
+
+function normalizeTimeInput(t) {
+  if (!t) return null;
+  const parts = t.trim().split(':');
+  if (parts.length === 2) {
+    // MM:SS
+    const mm = String(parseInt(parts[0],10)).padStart(2,'0');
+    const ss = String(parseInt(parts[1],10)).padStart(2,'0');
+    return `00:${mm}:${ss}`;
+  } else if (parts.length === 3) {
+    const hh = String(parseInt(parts[0],10)).padStart(2,'0');
+    const mm = String(parseInt(parts[1],10)).padStart(2,'0');
+    const ss = String(parseInt(parts[2],10)).padStart(2,'0');
+    return `${hh}:${mm}:${ss}`;
+  } else {
+    return null;
+  }
 }
 
-async function validateAndPreview(filename, start, end) {
-  const folderHandle = await getStoredDataFolderHandle();
-  if (!folderHandle) return { ok:false, message:"No data folder selected (Page 2)" };
+function downloadTextAsFile(filename, text) {
+  const blob = new Blob([text], {type: 'text/csv;charset=utf-8;'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename; document.body.appendChild(a); a.click();
+  setTimeout(()=>{ URL.revokeObjectURL(url); a.remove(); }, 1500);
+}
 
-  const found = await findFileInHandle(folderHandle, filename);
-  if (!found) return { ok:false, message:"File not found in data folder" };
+/* jobList holds records that user added (manual + uploaded). Each job has local id, payload, status etc. */
+const jobList = [];
 
-  const fh = found.fileHandle;
-  const file = await fh.getFile();
-  const ext = (file.name.split('.').pop() || '').toLowerCase();
+function updateJobsSummary() {
+  const s = jobList.length === 0 ? 'No jobs added' : `${jobList.length} job(s) — ${jobList.filter(j=>j.status==='done').length} done`;
+  document.getElementById('jobsSummary').textContent = s;
+}
 
-  const startOffset = parseOffsetToSeconds(start);
-  const endOffset = parseOffsetToSeconds(end);
-  if (isNaN(startOffset) || isNaN(endOffset)) return { ok:false, message:"Invalid Start/End time format" };
-  if (startOffset >= endOffset) return { ok:false, message:"StartTime must be less than EndTime" };
+/* UI helpers */
+function createJobCard(job) {
+  const card = document.createElement('div');
+  card.className = 'p-4 rounded shadow border bg-white';
+  card.id = `job-${job.id}`;
 
-  // --- Audio ---
-  // --- AUDIO (drop-in replacement for your audio branch) ---
-if (['wav','mp3','ogg','m4a','webm'].includes(ext)) {
-  return new Promise(resolve => {
-    const url = URL.createObjectURL(file);
+  const hdr = document.createElement('div');
+  hdr.className = 'flex justify-between items-center';
+  hdr.innerHTML = `<div class="font-mono text-sm">File: ${escapeHtml(job.payload.filename || '')}</div>
+                   <div class="text-xs text-slate-500">Start: ${escapeHtml(job.payload.start_date+' '+job.payload.start_time)} End: ${escapeHtml(job.payload.end_date+' '+job.payload.end_time)}</div>`;
+  card.appendChild(hdr);
 
-    // Build a preview container that holds the audio + controls
-    const container = document.createElement("div");
-    container.className = "space-y-2";
+  const statusLine = document.createElement('div');
+  statusLine.className = 'mt-2 text-sm text-slate-600';
+  statusLine.innerHTML = `<div id="status-${job.id}">Queued</div>
+    <div class="w-full bg-slate-100 mt-2 h-2 rounded"><div id="bar-${job.id}" class="h-2 bg-indigo-500 rounded" style="width:0%"></div></div>`;
+  card.appendChild(statusLine);
 
-    const audio = document.createElement("audio");
+  const actions = document.createElement('div');
+  actions.className = 'mt-3 flex gap-2';
+  const removeBtn = document.createElement('button');
+  removeBtn.className = 'px-2 py-1 bg-red-50 text-red-700 rounded text-sm'; removeBtn.textContent = 'Remove';
+  removeBtn.onclick = async () => {
+    // optional: remove temp files as well
+    if (job.result && job.result.gps && job.result.gps.temp_path) {
+      try { await window.pywebview.api.remove_temp_file(job.result.gps.temp_path); } catch(e){}
+    }
+    card.remove();
+    const idx = jobList.findIndex(j=>j.id===job.id);
+    if (idx>=0) jobList.splice(idx,1);
+    updateJobsSummary();
+  };
+  actions.appendChild(removeBtn);
+
+  const exportBtn = document.createElement('button');
+  exportBtn.className = 'px-2 py-1 bg-slate-100 text-slate-800 rounded text-sm'; exportBtn.textContent = 'Export job';
+  exportBtn.onclick = () => {
+    const csv = `FileName,StartDate,StartTime,EndDate,EndTime\n${(job.payload.filename||'')},${job.payload.start_date},${job.payload.start_time},${job.payload.end_date},${job.payload.end_time}\n`;
+    downloadTextAsFile(`job-${job.id}.csv`, csv);
+  };
+  actions.appendChild(exportBtn);
+
+  card.appendChild(actions);
+
+  // area for previews and download buttons
+  const resultsWrap = document.createElement('div'); resultsWrap.className = 'mt-3 space-y-2'; resultsWrap.id = `results-${job.id}`;
+  card.appendChild(resultsWrap);
+
+  document.getElementById('recordsContainer').appendChild(card);
+  updateJobsSummary();
+}
+
+/* Start a job: call pywebview API to start job and poll status */
+async function startJob(job) {
+  try {
+    const resp = await window.pywebview.api.start_process_time_range(job.payload);
+    if (!resp || !resp.job_id) {
+      setStatus(job.id, "error", "Failed to start job");
+      return;
+    }
+    job.job_id = resp.job_id;
+    job.status = 'running';
+    setStatus(job.id, "running", "Processing...");
+    pollJob(job);
+  } catch (e) {
+    setStatus(job.id, "error", "Start failed: "+e);
+  }
+}
+
+function setStatus(localId, status, text) {
+  const st = document.getElementById(`status-${localId}`);
+  if (st) st.textContent = `${text}`;
+  const bar = document.getElementById(`bar-${localId}`);
+  if (bar) {
+    if (status === 'running') bar.style.width = '10%';
+    else if (status === 'done') bar.style.width = '100%';
+    else if (status === 'error') { bar.style.width = '100%'; bar.style.background = '#ef4444'; }
+  }
+}
+
+async function pollJob(job) {
+  const poll = async () => {
+    const res = await window.pywebview.api.get_job_status(job.job_id);
+    if (!res || !res.ok) {
+      setStatus(job.id, 'error', 'Job status error');
+      job.status = 'error';
+      return;
+    }
+    const s = res.status;
+    const prog = res.progress || 0;
+    const msgs = res.messages || [];
+    const stEl = document.getElementById(`status-${job.id}`);
+    if (stEl && msgs.length) stEl.textContent = msgs[msgs.length-1];
+    const bar = document.getElementById(`bar-${job.id}`);
+    if (bar) bar.style.width = `${Math.max(5, prog)}%`;
+
+    if (s === 'running') {
+      setTimeout(poll, 600);
+    } else if (s === 'done') {
+      job.status = 'done';
+      job.result = res.result;
+      job.messages = res.messages;
+      setStatus(job.id, 'done', 'Completed');
+      showJobResult(job);
+    } else if (s === 'error') {
+      job.status = 'error';
+      setStatus(job.id, 'error', res.error || 'Error');
+    } else {
+      setTimeout(poll, 600);
+    }
+  };
+  poll();
+}
+
+/* showJobResult renders previews and download buttons */
+function showJobResult(job) {
+  const wrap = document.getElementById(`results-${job.id}`);
+  wrap.innerHTML = ''; // clear
+  if (!job.result) {
+    wrap.textContent = "No result";
+    return;
+  }
+
+  // Audio
+  if (job.result.audio_match) {
+    const audioBox = document.createElement('div');
+    audioBox.innerHTML = `<div class="text-sm font-medium">Audio matched: ${escapeHtml(job.result.audio_match.path)}</div>`;
+    const audio = document.createElement('audio');
     audio.controls = true;
-    audio.src = url;
-    audio.className = "w-full";
-    container.appendChild(audio);
+    audio.src = `file:///${job.result.audio_match.path}`;
+    audio.className = 'w-full mt-2';
+    audioBox.appendChild(audio);
 
-    // Controls: Lock toggle + Play Range button
-    const controls = document.createElement("div");
-    controls.className = "flex items-center gap-3 text-xs";
-    controls.innerHTML = `
-      <label class="inline-flex items-center gap-2">
-        <input type="checkbox" class="range-lock" checked>
-        <span>Lock to ${escapeHtml(formatSecondsToHMS(startOffset))} – ${escapeHtml(formatSecondsToHMS(endOffset))}</span>
-      </label>
-      <button type="button" class="play-range px-2 py-1 rounded bg-slate-800 text-white">Play range</button>
-      <span class="text-slate-500">Uncheck to play full file</span>
-    `;
-    container.appendChild(controls);
-
-    const lock = controls.querySelector(".range-lock");
-    const playBtn = controls.querySelector(".play-range");
-
-    const timeUpdateHandler = () => {
-      if (!lock.checked) return; // enforcement off
-      // Keep user inside the window while locked
-      if (audio.currentTime < startOffset) audio.currentTime = startOffset;
-      if (audio.currentTime >= endOffset - 0.05) audio.pause();
-    };
-
-    const applyLockHandlers = () => {
-      if (lock.checked) {
-        // (Re)attach enforcement
-        audio.addEventListener("timeupdate", timeUpdateHandler);
-        // If user is outside the window when locking, snap to start
-        if (audio.currentTime < startOffset || audio.currentTime > endOffset) {
-          audio.currentTime = startOffset;
-        }
-      } else {
-        // Remove enforcement so user can play anywhere
-        audio.removeEventListener("timeupdate", timeUpdateHandler);
-      }
-    };
-
-    audio.onloadedmetadata = () => {
-      const duration = audio.duration;
-      if (startOffset > duration || endOffset > duration) {
-        resolve({
-          ok: false,
-          message: `Invalid time range. Duration ${formatSecondsToHMS(duration)}`
-        });
-        return;
-      }
-
-      // Initialize in locked, cropped preview mode
-      audio.currentTime = startOffset;
-      applyLockHandlers();
-
-      // Button: play only the selected range
-      playBtn.addEventListener("click", () => {
-        audio.currentTime = startOffset;
+    // If offsets provided
+    if (job.result.audio_match.offset_seconds) {
+      const os = job.result.audio_match.offset_seconds;
+      // Play region controls
+      const control = document.createElement('div'); control.className = 'mt-2 flex items-center gap-2 text-xs';
+      control.innerHTML = `<div>Play region from ${Math.max(0,Math.floor(os.start))}s to ${Math.max(0,Math.floor(os.end))}s</div>
+        <button class="px-2 py-1 bg-slate-100 rounded">Play region</button>`;
+      const playBtn = control.querySelector('button');
+      playBtn.onclick = () => {
+        audio.currentTime = Math.max(0, os.start);
+        const onTime = () => {
+          if (audio.currentTime >= os.end - 0.05) {
+            audio.pause();
+            audio.removeEventListener('timeupdate', onTime);
+          }
+        };
+        audio.addEventListener('timeupdate', onTime);
         audio.play();
-      });
+      };
+      audioBox.appendChild(control);
+    }
 
-      // Toggle: (un)lock the crop
-      lock.addEventListener("change", applyLockHandlers);
+    wrap.appendChild(audioBox);
+  }
 
-      resolve({
-        ok: true,
-        message: `Valid. ${formatSecondsToHMS(startOffset)} → ${formatSecondsToHMS(endOffset)} (Duration ${formatSecondsToHMS(duration)})`,
-        preview: container
-      });
+  // For each of gps/imu/prox: show preview + download button
+  ["gps","imu","prox"].forEach(key => {
+    const part = job.result[key];
+    if (!part) return;
+    const box = document.createElement('div'); box.className = 'border rounded p-2 mt-2';
+    const hdr = document.createElement('div'); hdr.className = 'flex items-center justify-between';
+    hdr.innerHTML = `<div class="text-sm font-medium">${key.toUpperCase()} — ${part.rows} row(s)</div>`;
+    box.appendChild(hdr);
+
+    // preview
+    const pre = document.createElement('pre'); pre.className = 'text-xs overflow-auto max-h-40 mt-2 p-2 bg-slate-50 rounded';
+    pre.textContent = part.preview || '(no preview)';
+    box.appendChild(pre);
+
+    const actions = document.createElement('div'); actions.className = 'mt-2 flex gap-2';
+    const dlBtn = document.createElement('button'); dlBtn.className = 'px-2 py-1 bg-indigo-600 text-white rounded text-sm'; dlBtn.textContent = 'Download CSV';
+    dlBtn.onclick = async () => {
+  try {
+    // Ask Python to open a Save As dialog and copy the temp file to chosen location
+    if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.save_temp_file === 'function') {
+      const r = await window.pywebview.api.save_temp_file(part.temp_path);
+      if (r && r.ok) {
+        alert('Saved to: ' + r.dest);
+      } else {
+        if (r && r.reason && r.reason !== 'cancelled') alert('Save failed: ' + r.reason);
+        else if (r && r.reason === 'cancelled') { /* user cancelled */ }
+        else {
+          // fallback to reading file and client-side download
+          const resp = await window.pywebview.api.download_temp_file(part.temp_path);
+          if (resp && resp.ok) downloadTextAsFile((part.temp_path.split('/').pop()|| 'file.csv'), resp.text);
+          else alert('Failed to read temp file');
+        }
+      }
+    } else {
+      // fallback: read file via API and download via blob
+      const resp = await window.pywebview.api.download_temp_file(part.temp_path);
+      if (resp && resp.ok) {
+        const fname = (part.temp_path.split("/").slice(-1)[0]) || `${key}.csv`;
+        downloadTextAsFile(fname, resp.text);
+      } else {
+        alert('Failed to read temp file');
+      }
+    }
+  } catch (e) {
+    console.error(e);
+    alert('Download failed: ' + e);
+  }
+};
+
+    actions.appendChild(dlBtn);
+
+    const deleteBtn = document.createElement('button'); deleteBtn.className='px-2 py-1 bg-red-50 text-red-700 rounded text-sm'; deleteBtn.textContent='Delete temp';
+    deleteBtn.onclick = async () => {
+      const r = await window.pywebview.api.remove_temp_file(part.temp_path);
+      if (r && r.ok) { alert('Deleted'); pre.textContent = '(deleted)'; }
+      else alert('Delete failed: ' + (r.reason||''));
     };
+    actions.appendChild(deleteBtn);
 
-    audio.onerror = () => {
-      resolve({ ok: false, message: "Failed to load audio" });
-    };
+    box.appendChild(actions);
+    wrap.appendChild(box);
   });
-}
 
-  // --- CSV ---
-  else if (ext === 'csv' || ext === 'txt') {
-    const text = await file.text();
-    const rows = parseCSV(text);
-    if (!rows || rows.length < 2) return { ok:false, message:"CSV empty or invalid" };
-
-    const headers = rows[0];
-    const data = rows.slice(1);
-
-    // detect timestamp column
-    let tsCol = headers.findIndex(h=>/time|timestamp|date/i.test(h));
-    if (tsCol === -1) return { ok:false, message:"No timestamp column detected in CSV" };
-
-    // file start from filename
-    const fileStart = parseFilenameToDate(file.name);
-    if (!fileStart) return { ok:false, message:"Cannot parse timestamp from filename" };
-
-    const absStart = new Date(fileStart.getTime() + startOffset*1000);
-    const absEnd = new Date(fileStart.getTime() + endOffset*1000);
-
-    const filtered = data.filter(row => {
-      const v = row[tsCol];
-      const d = new Date(v);
-      return !isNaN(d) && d >= absStart && d <= absEnd;
-    });
-
-    if (!filtered.length) return { ok:false, message:"No rows within requested time window" };
-
-    // build preview table
-    const table = document.createElement("table");
-    table.className = "min-w-full text-xs border";
-    table.innerHTML = `
-      <thead><tr>${headers.map(h=>`<th class="border px-2 py-1">${escapeHtml(h)}</th>`).join("")}</tr></thead>
-      <tbody>${filtered.slice(0,50).map(r=>`<tr>${r.map(c=>`<td class="border px-2 py-1">${escapeHtml(c)}</td>`).join("")}</tr>`).join("")}</tbody>
-    `;
-
-    return { ok:true, message:`Valid. Showing ${filtered.length} rows inside window`, preview: table };
-  }
-
-  else {
-    return { ok:false, message:"Unsupported file type" };
+  // messages
+  if (job.messages && job.messages.length) {
+    const mbox = document.createElement('div'); mbox.className = 'mt-2 text-xs text-slate-500';
+    mbox.textContent = job.messages.join(' | ');
+    wrap.appendChild(mbox);
   }
 }
 
-async function addRecordCard(filename, start, end) {
-  const result = await validateAndPreview(filename, start, end);
-
-  const card = document.createElement("div");
-  card.className = `p-4 rounded shadow border ${result.ok ? "border-green-500 bg-green-50" : "border-red-500 bg-red-50"}`;
-
-  card.innerHTML = `
-    <div class="font-mono text-sm mb-2">FileName: ${escapeHtml(filename)}</div>
-    <div class="text-sm">StartTime: ${escapeHtml(start)} | EndTime: ${escapeHtml(end)}</div>
-    <div class="mt-1 font-medium ${result.ok ? "text-green-700" : "text-red-700"}">
-      Status: ${result.ok ? "✅ Valid" : "❌ Invalid"} – ${result.message}
-    </div>
-  `;
-
-  if (result.preview) {
-    const wrap = document.createElement("div");
-    wrap.className = "mt-3";
-    wrap.appendChild(result.preview);
-    card.appendChild(wrap);
+/* Handlers for adding jobs and loading CSVs */
+function addJobFromInputs() {
+  const filename = document.getElementById('filename').value.trim();
+  const start_date = document.getElementById('startDate').value;
+  const start_time = document.getElementById('startTime').value.trim();
+  const end_date = document.getElementById('endDate').value;
+  const end_time = document.getElementById('endTime').value.trim();
+  if (!(start_date && start_time && end_date && end_time)) {
+    alert('Fill Start/End date & time (FileName optional)');
+    return;
   }
-
-  document.getElementById("recordsContainer").appendChild(card);
+  const st = normalizeTimeInput(start_time);
+  const et = normalizeTimeInput(end_time);
+  if (!st || !et) { alert('Invalid time format. Use MM:SS or HH:MM:SS'); return; }
+  const payload = { filename: filename, start_date: start_date, start_time: st, end_date: end_date, end_time: et };
+  const localId = String(Math.random()).slice(2,10);
+  const job = { id: localId, payload, status: 'queued', job_id: null, result: null, messages: [] };
+  jobList.push(job);
+  createJobCard(job);
+  // auto-start job
+  startJob(job);
 }
 
-/* Event Listeners */
-document.getElementById("addBtn").addEventListener("click", () => {
-  const fn = document.getElementById("filename").value.trim();
-  const st = document.getElementById("start").value.trim();
-  const et = document.getElementById("end").value.trim();
-  if (!fn || !st || !et) return alert("Fill all fields");
-  addRecordCard(fn, st, et);
-});
+document.getElementById('addBtn').addEventListener('click', addJobFromInputs);
 
-document.getElementById("loadCsvBtn").addEventListener("click", async () => {
-  const fileInput = document.getElementById("csvFile");
-  if (!fileInput.files.length) return alert("Select a CSV file first");
-
-  const file = fileInput.files[0];
+/* CSV Load: read file, parse rows, add jobs to list (not auto-start until Process All clicked) */
+document.getElementById('loadCsvBtn').addEventListener('click', async () => {
+  const fi = document.getElementById('csvFile');
+  if (!fi.files.length) return alert('Select CSV file');
+  const file = fi.files[0];
   const text = await file.text();
   const rows = parseCSV(text);
-  if (!rows || rows.length < 2) return alert("CSV empty");
-
+  if (!rows || rows.length < 2) return alert('CSV empty or invalid');
+  const header = rows[0].map(h=>h.trim().toLowerCase());
+  const mapping = {};
+  // expected columns: filename,startdate,starttime,enddate,endtime
+  header.forEach((h,i)=> mapping[h] = i);
+  const getVal = (r, keys) => {
+    for (const k of keys) {
+      if (k in mapping) return r[mapping[k]] || '';
+    }
+    return '';
+  };
   rows.slice(1).forEach(r => {
-    const [fn, st, et] = r;
-    if (fn && st && et) addRecordCard(fn, st, et);
+    const payload = {
+      filename: getVal(r, ['filename']),
+      start_date: getVal(r, ['startdate','start_date']),
+      start_time: getVal(r, ['starttime','start_time']),
+      end_date: getVal(r, ['enddate','end_date']),
+      end_time: getVal(r, ['endtime','end_time'])
+    };
+    const localId = String(Math.random()).slice(2,10);
+    const job = { id: localId, payload, status: 'queued', job_id: null, result: null, messages: [] };
+    jobList.push(job);
+    createJobCard(job);
   });
+  updateJobsSummary();
 });
+
+/* Process All button: start jobs sequentially to avoid overload */
+document.getElementById('processAllBtn').addEventListener('click', async () => {
+  for (const job of jobList) {
+    if (job.status === 'queued') {
+      await startJob(job);
+      // small delay to avoid race
+      await new Promise(r=>setTimeout(r,200));
+    }
+  }
+});
+
+/* Export jobList to CSV */
+document.getElementById('exportJobsBtn').addEventListener('click', () => {
+  let csv = 'FileName,StartDate,StartTime,EndDate,EndTime\n';
+  for (const j of jobList) {
+    csv += `${j.payload.filename||''},${j.payload.start_date||''},${j.payload.start_time||''},${j.payload.end_date||''},${j.payload.end_time||''}\n`;
+  }
+  downloadTextAsFile('jobs_export.csv', csv);
+});
+
+/* On load: show saved jobs if any (we keep in-memory only for now) */
+updateJobsSummary();
 </script>
 </body>
 </html>

@@ -1,28 +1,67 @@
-import os, sys, tkinter as tk
-from tkinter import filedialog
+# main.py
+import os
+import sys
+import json
+import threading
+from pathlib import Path
+
 import webview
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# ensure apis package is importable (if main.py run from project root)
+BASE_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(BASE_DIR))
+
+from apis import file_picker, process_range, utils
+
+# Clear temp_exports on startup as requested
+utils.ensure_temp_dir()
+utils.clear_temp_dir()
 
 class Api:
+    # File/folder pickers
     def pick_catta_csv(self):
-        try:
-            root = tk.Tk(); root.withdraw()
-            file_path = filedialog.askopenfilename(
-                title="Select Catta CSV",
-                filetypes=[("CSV files","*.csv"), ("All files","*.*")]
-            )
-            root.destroy()
-            if not file_path:
-                return {"ok": False, "reason": "cancelled"}
-            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-                text = f.read()
-            return {"ok": True, "name": os.path.basename(file_path), "path": file_path, "text": text}
-        except Exception as e:
-            return {"ok": False, "reason": str(e)}
+        return file_picker.pick_catta_csv()
+
+    def select_data_folder(self):
+        return file_picker.select_data_folder()
+
+    def get_data_folder(self):
+        return {"data_folder": utils.get_data_folder()}
+
+    # Job / processing API
+    def start_process_time_range(self, payload):
+        """Start processing job in background, return job_id immediately."""
+        return process_range.start_job(payload)
+
+    def get_job_status(self, job_id):
+        """Query job status (progress, messages, result when done)."""
+        return process_range.get_job_status(job_id)
+
+    def download_temp_file(self, temp_path):
+        """Return contents of a temp CSV (for JS to download)"""
+        return utils.read_temp_file(temp_path)
+
+    def remove_temp_file(self, temp_path):
+        """Remove a temp file (optional cleanup)"""
+        return utils.remove_temp_file(temp_path)
+
+    def list_temp_files(self):
+        return {"temp_dir": str(utils.get_temp_dir()), "files": utils.list_temp_files()}
+    
+    def list_directory(self, path):
+        return file_picker.list_directory(path)
+    
+    def save_temp_file(self, temp_path):
+        return file_picker.save_temp_file(temp_path)
 
 if __name__ == "__main__":
     api = Api()
-    html_file = os.path.join(BASE_DIR, "www", "page1.html")
-    webview.create_window("Vesper Desktop", f"file:///{html_file}", js_api=api)
-    webview.start()
+    # point webview to page3.html in the www folder
+    html_file = BASE_DIR / "www" / "page1.html"
+    if not html_file.exists():
+        print(f"ERROR: {html_file} not found. Put page3.html into www/")
+        raise SystemExit(1)
+
+    url = f"file:///{html_file}"
+    window = webview.create_window("Vesper — Page 3 (Timestamp)", url, js_api=api, width=1100, height=820)
+    webview.start(debug=True)
