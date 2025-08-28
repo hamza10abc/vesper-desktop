@@ -13,6 +13,12 @@ try:
 except Exception:
     catta_join = None
 
+# video index (OCR + cache)
+try:
+    from apis import video_index
+except Exception:
+    video_index = None
+
 JOB_STORE = {}
 
 def normalize_time_str(tstr):
@@ -85,24 +91,125 @@ def _wav_duration_seconds(path):
         return None
 
 def _locate_catta_csv(data_folder):
-    # 1. Configured path wins
-    p = utils.get_catta_path()
+    """
+    Safer catta CSV discovery:
+     - use configured path first (utils.get_catta_path())
+     - otherwise search only the top-level of data_folder (NOT inside vesper subfolders)
+     - match stricter filename patterns: 'catta', 'catta_tag', 'tagging'
+    """
+    # 1) configured path wins
+    p = None
+    try:
+        p = utils.get_catta_path()
+    except Exception:
+        p = None
     if p and os.path.exists(p):
         return p
 
-    # 2. Fallback search inside data_folder
     if not data_folder or not os.path.isdir(data_folder):
         return None
 
-    candidates = [os.path.join(data_folder, f) for f in os.listdir(data_folder) if os.path.isfile(os.path.join(data_folder, f))]
+    # candidates: search only immediate files inside data_folder (do not walk into vesper/<subfolders>)
+    candidates = []
+    for entry in os.listdir(data_folder):
+        full = os.path.join(data_folder, entry)
+        if os.path.isfile(full):
+            candidates.append(full)
+
+    # pattern: prefers filenames containing these tokens (case-insensitive)
     patterns = ['catta', 'catta_tag', 'catta-tag', 'tagging', 'catta_tagging']
     for cand in candidates:
         lower = os.path.basename(cand).lower()
-        if any(tok in lower for tok in patterns):
-            return cand
+        for tok in patterns:
+            if tok in lower:
+                return cand
 
+    # none found
     return None
 
+def _parse_iso_safe(s):
+    if not s: return None
+    try:
+        # accept pure date or datetime
+        return datetime.fromisoformat(s)
+    except Exception:
+        # try trimming fractional seconds/trailing stuff
+        try:
+            return datetime.strptime(s, "%Y-%m-%dT%H:%M:%S")
+        except Exception:
+            try:
+                return datetime.strptime(s, "%Y-%m-%d %H:%M:%S")
+            except Exception:
+                return None
+
+def _iso_from_dt(dt):
+    if not dt: return None
+    return dt.isoformat()
+
+def _compute_video_start_from_overlap_and_offset(overlap_iso, offset_start_s):
+    try:
+        o = _parse_iso_safe(overlap_iso)
+        if o is None:
+            return None
+        return o - timedelta(seconds=offset_start_s)
+    except Exception:
+        return None
+
+def _format_date_and_time_parts(iso_str):
+    dt = _parse_iso_safe(iso_str)
+    if not dt:
+        return None, None
+    return dt.strftime("%Y-%m-%d"), dt.strftime("%H:%M:%S")
+
+def _safe_get(v, *keys):
+    for k in keys:
+        if k in v and v[k] is not None:
+            return v[k]
+    return None
+
+def _normalize_video_entry(v):
+    """
+    Normalize various key names we might receive from video_index.
+    Return a dict with canonical keys:
+      - video_file
+      - video_path
+      - video_start_iso
+      - video_end_iso
+      - overlap_start_iso
+      - overlap_end_iso
+      - offsets (dict with start_s,end_s) if present
+      - vesper
+      - duration_s (optional)
+    """
+    out = {}
+    # filename/file
+    out['video_file'] = _safe_get(v, 'video_file', 'file', 'name')
+    # path
+    out['video_path'] = _safe_get(v, 'video_path', 'path', 'filepath', 'file_path')
+    # canonical iso fields
+    out['video_start_iso'] = _safe_get(v, 'video_start', 'video_start_iso', 'start_time', 'start', 'video_start_time')
+    out['video_end_iso'] = _safe_get(v, 'video_end', 'video_end_iso', 'end_time', 'end', 'video_end_time')
+    out['overlap_start_iso'] = _safe_get(v, 'overlap_start', 'overlap_start_iso')
+    out['overlap_end_iso'] = _safe_get(v, 'overlap_end', 'overlap_end_iso')
+    # offsets
+    offs = _safe_get(v, 'offsets', 'offset')
+    out['offsets'] = None
+    if isinstance(offs, dict):
+        # try multiple key names
+        start_s = _safe_get(offs, 'start_s', 'start', 'start_seconds')
+        end_s = _safe_get(offs, 'end_s', 'end', 'end_seconds')
+        try:
+            if start_s is not None or end_s is not None:
+                out['offsets'] = {}
+                out['offsets']['start_s'] = float(start_s) if start_s is not None else None
+                out['offsets']['end_s'] = float(end_s) if end_s is not None else None
+        except Exception:
+            out['offsets'] = None
+    # extra helpful metadata
+    out['vesper'] = _safe_get(v, 'vesper', 'tag')
+    out['duration_s'] = _safe_get(v, 'duration_s', 'duration')
+    out['frame_found'] = _safe_get(v, 'frame_found')
+    return out
 
 def _run_job(job_id, payload):
     state = JOB_STORE[job_id]
@@ -186,7 +293,31 @@ def _run_job(job_id, payload):
                 if os.path.isdir(p) and name.lower().startswith("vesper"):
                     vesper_dirs.append((name, p))
 
-        # scanning based on start_dt/end_dt (same as earlier behavior)
+        # --- Launch video scan FIRST in background (heavy) ---
+        video_holder = {"matches": [], "messages": [], "done": False}
+        def _video_task():
+            if video_index is None:
+                video_holder["messages"].append("Video OCR not available: apis/video_index.py import failed.")
+                video_holder["done"] = True
+                return
+            try:
+                vids, vmsgs = video_index.find_videos_overlapping(
+                    vesper_dirs, start_dt, end_dt,
+                    frame_interval=5,  # tune if needed
+                    max_frames=None,   # or a small cap to bound time
+                    build_cache=True
+                )
+                video_holder["matches"] = vids
+                video_holder["messages"].extend(vmsgs)
+            except Exception as ve:
+                video_holder["messages"].append(f"Video scan failed: {ve}")
+            finally:
+                video_holder["done"] = True
+
+        vthread = threading.Thread(target=_video_task, daemon=True)
+        vthread.start()
+
+        # --- SENSOR SCANNING (GPS/IMU/PROX) in main thread as before ---
         gps_rows = []; imu_rows = []; prox_rows = []
         total_vespers = len(vesper_dirs)
         processed = 0
@@ -263,7 +394,7 @@ def _run_job(job_id, payload):
                     except: continue
 
             processed += 1
-            state["progress"] = int((processed / max(1, total_vespers)) * 80)
+            state["progress"] = int((processed / max(1, total_vespers)) * 70) + 10  # leave room for later steps
 
         state["messages"].append(f"Collected GPS={len(gps_rows)} IMU={len(imu_rows)} PROX={len(prox_rows)}")
         state["progress"] = 85
@@ -310,7 +441,15 @@ def _run_job(job_id, payload):
             if not catta_join:
                 state["messages"].append("catta_join module not available in apis/catta_join.py; create it or place it into apis/.")
 
-        state["progress"] = 95
+        state["progress"] = 93
+
+        # ----- Wait for video thread to complete (it ran concurrently with scanning) -----
+        try:
+            vthread.join()  # wait for video OCR/cache scanning to finish
+            if video_holder["messages"]:
+                state["messages"].extend(video_holder["messages"])
+        except Exception as je:
+            state["messages"].append(f"Video join failed: {je}")
 
         def build_preview(path, max_rows=200, max_chars=5000):
             try:
@@ -325,11 +464,68 @@ def _run_job(job_id, payload):
             except:
                 return ""
 
+        # ---------- FORMAT VIDEO RESULTS FOR UI (robust to different key names) ----------
+        video_matches = []
+        for raw_v in video_holder["matches"]:
+            try:
+                norm = _normalize_video_entry(raw_v)
+
+                # compute video_start_iso if missing and possible from overlap + offsets
+                video_start_iso = norm.get('video_start_iso')
+                video_end_iso = norm.get('video_end_iso')
+                overlap_iso = norm.get('overlap_start_iso') or norm.get('overlap_start')
+                overlap_end_iso = norm.get('overlap_end_iso') or norm.get('overlap_end')
+
+                # If canonical iso missing, but offsets+overlap present -> compute
+                if not video_start_iso and overlap_iso and norm.get('offsets') and norm['offsets'].get('start_s') is not None:
+                    maybe_start = _compute_video_start_from_overlap_and_offset(overlap_iso, norm['offsets']['start_s'])
+                    if maybe_start:
+                        video_start_iso = _iso_from_dt(maybe_start)
+
+                # If end missing but duration present -> build end
+                if not video_end_iso and video_start_iso and norm.get('duration_s'):
+                    try:
+                        vstart_dt = _parse_iso_safe(video_start_iso)
+                        if vstart_dt:
+                            v_end_dt = vstart_dt + timedelta(seconds=float(norm['duration_s']))
+                            video_end_iso = _iso_from_dt(v_end_dt)
+                    except Exception:
+                        pass
+
+                # Final formatting: date + time parts for UI
+                sd, st = _format_date_and_time_parts(video_start_iso) if video_start_iso else (None, None)
+                ed, et = _format_date_and_time_parts(video_end_iso) if video_end_iso else (None, None)
+
+                video_matches.append({
+                    "video_file": norm.get('video_file') or raw_v.get('file') or os.path.basename(norm.get('video_path') or raw_v.get('path') or ''),
+                    "vesper": norm.get('vesper') or raw_v.get('vesper') or '',
+                    "start_date": sd or '',
+                    "start_time": st or '',
+                    "end_date": ed or '',
+                    "end_time": et or '',
+                    "overlap_start": overlap_iso or raw_v.get('overlap_start'),
+                    "overlap_end": overlap_end_iso or raw_v.get('overlap_end'),
+                    "video_path": norm.get('video_path') or raw_v.get('path') or None,
+                    "video_start_iso": video_start_iso,
+                    "video_end_iso": video_end_iso,
+                    "offsets": norm.get('offsets'),
+                    "duration_s": norm.get('duration_s'),
+                    "frame_found": norm.get('frame_found')
+                })
+            except Exception as ve:
+                # don't crash job; capture message for debugging
+                state["messages"].append(f"Video formatting failed for {raw_v}: {ve}")
+
+        # ---------- FINAL RESULT ----------
         result = {
             "audio_match": None,
             "gps": {"temp_path": gps_path, "rows": len(gps_rows), "preview": build_preview(gps_path)},
             "imu": {"temp_path": imu_path, "rows": len(imu_rows), "preview": build_preview(imu_path)},
             "prox": {"temp_path": prox_path, "rows": len(prox_rows), "preview": build_preview(prox_path)},
+            "videos": {
+                "rows": len(video_matches),
+                "matches": video_matches
+            },
             "messages": state["messages"]
         }
 

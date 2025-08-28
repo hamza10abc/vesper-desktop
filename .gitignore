@@ -5,3 +5,5 @@ __pycache__
 main.spec
 *.pyc
 temp_*
+OCR_20250520_104707.mp4
+video_ocr_vesper.py

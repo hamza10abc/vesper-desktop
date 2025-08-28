@@ -1,9 +1,16 @@
+## Main dependencies
 fastapi
 uvicorn[standard]
 pywebview
 python-multipart
 pydantic
 
+## for OCR and video processing
+easyocr
+opencv-python
+torch
+torchvision
 
+## for packaging
 pyinstaller
 pywebview[qt]

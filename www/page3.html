@@ -65,8 +65,13 @@
         </div>
 
         <!-- PREVIEWS (gps/imu/prox) -->
-        <!-- CHANGE: stack vertically (one under another) -->
         <div id="previews" class="mt-4 flex flex-col gap-3"></div>
+
+        <!-- VIDEO MATCHES -->
+        <div id="videoSection" class="mt-6 hidden">
+          <h3 class="text-lg font-medium mb-2">Video matches</h3>
+          <div id="videoList" class="space-y-3"></div>
+        </div>
       </div>
 
       <hr class="my-6" />
@@ -101,8 +106,10 @@ function formatHMSFromDate(d) {
 }
 function fileUrlFromPath(path){
   if (!path) return null;
-  const p = path.replace(/\\/g, '/');
-  return 'file:///' + encodeURI(p.replace(/^\/+/, ''));
+  const p = String(path).replace(/\\/g, '/');
+  // on Windows ensure triple-slash: file:///C:/...
+  if (!p.startsWith('/')) return 'file:///' + encodeURI(p.replace(/^\/+/, ''));
+  return 'file://' + encodeURI(p);
 }
 
 /* --- API helpers (desktop compatibility) --- */
@@ -157,6 +164,8 @@ const absTimes = document.getElementById('absTimes');
 const csvFile = document.getElementById('csvFile');
 const loadCsvBtn = document.getElementById('loadCsvBtn');
 const batchStatus = document.getElementById('batchStatus');
+const videoSection = document.getElementById('videoSection');
+const videoList = document.getElementById('videoList');
 
 function showLog(text){
   logMsgs.textContent = text;
@@ -203,11 +212,142 @@ async function handlePollUpdate(jobId, res){
   }
 }
 
-/* --- Render job result: preview cards and audio hookup --- */
+/* --- VIDEO player builder: lock/unlock + play overlap --- */
+function formatSecondsToHMS(s) {
+  if (!isFinite(s) || s == null) return '0:00';
+  s = Math.floor(s);
+  const hh = Math.floor(s/3600); const mm = Math.floor((s%3600)/60); const ss = s%60;
+  return (hh>0 ? hh+':' : '') + String(mm).padStart(hh>0?2:1,'0') + ':' + String(ss).padStart(2,'0');
+}
+
+function createVideoPlayer(match) {
+  // match must include: video_path (or path), offsets.start_s/end_s OR video_start/overlap ISO strings to compute offsets
+  const wrap = document.createElement('div');
+  wrap.className = 'p-3 bg-white border rounded';
+
+  const meta = document.createElement('div');
+  meta.className = 'flex justify-between items-center';
+  meta.innerHTML = `<div>
+      <div class="font-medium mono text-sm">${escapeHtml(match.video_file || '')}</div>
+      <div class="text-xs text-slate-500">${escapeHtml(match.vesper || '')}</div>
+    </div>
+    <div class="text-xs text-slate-600">
+      ${escapeHtml(match.start_date || '')} ${escapeHtml(match.start_time || '')}
+      &nbsp;→&nbsp;
+      ${escapeHtml(match.end_date || '')} ${escapeHtml(match.end_time || '')}
+    </div>`;
+  wrap.appendChild(meta);
+
+  // video element
+  const vEl = document.createElement('video');
+  vEl.controls = true;
+  vEl.className = 'w-full mt-3 rounded bg-black/5';
+  const vpath = match.video_path || match.path || match.file_path || match.path_raw || null;
+  if (vpath) vEl.src = fileUrlFromPath(vpath);
+
+  // controls: lock checkbox, play overlap button, info
+  const controls = document.createElement('div');
+  controls.className = 'mt-2 flex items-center gap-3';
+
+  const lockLabel = document.createElement('label');
+  lockLabel.className = 'inline-flex items-center gap-2 text-sm';
+  lockLabel.innerHTML = `<input type="checkbox" class="video-lock" checked> <span>Lock to overlap</span>`;
+  controls.appendChild(lockLabel);
+
+  const playBtn = document.createElement('button');
+  playBtn.className = 'px-2 py-1 rounded bg-slate-800 text-white text-sm';
+  playBtn.textContent = 'Play overlap';
+  controls.appendChild(playBtn);
+
+  const info = document.createElement('div');
+  info.className = 'text-xs text-slate-500 mono';
+  controls.appendChild(info);
+
+  wrap.appendChild(vEl);
+  wrap.appendChild(controls);
+
+  // compute offsets
+  let offsetStart = null, offsetEnd = null;
+  if (match.offsets && typeof match.offsets.start_s !== 'undefined') {
+    offsetStart = Number(match.offsets.start_s);
+    offsetEnd = Number(match.offsets.end_s);
+  } else if (match.video_start_iso && match.overlap_start) {
+    const vs = new Date(match.video_start_iso);
+    const os = new Date(match.overlap_start);
+    const oe = new Date(match.overlap_end);
+    if (!isNaN(vs) && !isNaN(os) && !isNaN(oe)) {
+      offsetStart = (os - vs) / 1000.0;
+      offsetEnd = (oe - vs) / 1000.0;
+    }
+  } else if (match.video_start && match.overlap_start) {
+    const vs = new Date(match.video_start);
+    const os = new Date(match.overlap_start);
+    const oe = new Date(match.overlap_end);
+    if (!isNaN(vs) && !isNaN(os) && !isNaN(oe)) {
+      offsetStart = (os - vs) / 1000.0;
+      offsetEnd = (oe - vs) / 1000.0;
+    }
+  }
+
+  if (offsetStart === null || offsetEnd === null || isNaN(offsetStart) || isNaN(offsetEnd)) {
+    info.textContent = 'Overlap offsets unavailable (cannot lock).';
+    lockLabel.querySelector('input').disabled = true;
+    playBtn.disabled = true;
+    return wrap;
+  }
+
+  info.textContent = `Offsets: ${formatSecondsToHMS(offsetStart)} → ${formatSecondsToHMS(offsetEnd)}`;
+
+  // enforce lock behavior
+  let enforce = null;
+  function addEnforce() {
+    if (enforce) return;
+    enforce = function() {
+      const locked = lockLabel.querySelector('input').checked;
+      if (!locked) return;
+      try {
+        if (vEl.currentTime < offsetStart) vEl.currentTime = offsetStart;
+        if (vEl.currentTime >= offsetEnd - 0.05) {
+          vEl.pause();
+        }
+      } catch (e) {}
+    };
+    vEl.addEventListener('timeupdate', enforce);
+    // snap to start if outside
+    vEl.currentTime = Math.max(0, Math.min(offsetStart, vEl.duration || offsetStart));
+  }
+  function removeEnforce() {
+    if (!enforce) return;
+    vEl.removeEventListener('timeupdate', enforce);
+    enforce = null;
+  }
+
+  if (lockLabel.querySelector('input').checked) addEnforce();
+
+  lockLabel.querySelector('input').addEventListener('change', (e) => {
+    if (e.target.checked) addEnforce();
+    else removeEnforce();
+  });
+
+  playBtn.addEventListener('click', () => {
+    if (!vEl.src) {
+      alert('Playback not available (no path).');
+      return;
+    }
+    lockLabel.querySelector('input').checked = true;
+    addEnforce();
+    vEl.currentTime = Math.max(0, offsetStart);
+    vEl.play().catch(()=>{/* user gesture may be required */});
+  });
+
+  return wrap;
+}
+
+/* --- Render job result: preview cards, audio hookup, and video matches --- */
 function renderResultForJob(jobId, result) {
   showLog((result.messages || []).join('\n'));
 
-  // AUDIO
+  // AUDIO (unchanged)
   if (result.audio_match && result.audio_match.path) {
     const audioPath = result.audio_match.path;
     jobAudioPaths[jobId] = audioPath;
@@ -285,18 +425,16 @@ function renderResultForJob(jobId, result) {
     audioCard.classList.add('hidden');
   }
 
-  // Build preview cards (STACKED). Order preserved: gps -> imu -> prox (prox last).
+  // Build preview cards (STACKED). Order preserved: gps -> imu -> prox
   previews.innerHTML = '';
   ['gps','imu','prox'].forEach(k=>{
     if (result[k]) {
       const p = result[k];
       const card = document.createElement('div');
-      // Ensure full width and vertical stacking
       card.className = 'w-full p-3 border rounded bg-slate-50';
       const title = document.createElement('div');
       title.innerHTML = `<div class="font-medium">${k.toUpperCase()}</div><div class="text-xs text-slate-500">rows: ${p.rows}</div>`;
       const pre = document.createElement('pre');
-      // CHANGE: larger bounded height and scroll (prevents pushing page down)
       pre.className = 'mt-2 text-xs overflow-auto max-h-80 bg-white p-2 border mono';
       pre.textContent = p.preview || '(no preview)';
       const dlBtn = document.createElement('button');
@@ -316,6 +454,62 @@ function renderResultForJob(jobId, result) {
       previews.appendChild(card);
     }
   });
+
+  // VIDEO MATCHES: render collapsible list with players
+  videoList.innerHTML = '';
+  const vmatches = (result.videos && result.videos.matches) ? result.videos.matches : [];
+  if (!vmatches || vmatches.length === 0) {
+    videoSection.classList.add('hidden');
+  } else {
+    videoSection.classList.remove('hidden');
+    vmatches.forEach((m, idx) => {
+      // use keys that process_range provides: video_file, vesper, start_date, start_time, end_date, end_time, overlap_start, overlap_end, video_path, offsets
+      const row = document.createElement('div');
+      row.className = 'p-2 border rounded bg-white flex items-center justify-between';
+
+      const left = document.createElement('div');
+      left.innerHTML = `<div class="font-medium mono text-sm">${escapeHtml(m.video_file || 'unknown')}</div>
+                        <div class="text-xs text-slate-500">${escapeHtml(m.vesper || '')}</div>`;
+
+      const right = document.createElement('div');
+      right.className = 'text-xs text-slate-600';
+      right.innerHTML = `${escapeHtml(m.start_date || '')} ${escapeHtml(m.start_time || '')} → ${escapeHtml(m.end_date || '')} ${escapeHtml(m.end_time || '')}
+        <button class="ml-3 px-2 py-1 text-xs rounded bg-slate-100 toggle-details">Show ▶</button>`;
+
+      row.appendChild(left);
+      row.appendChild(right);
+
+      // details container (hidden)
+      const details = document.createElement('div');
+      details.className = 'mt-2 hidden';
+
+      // enrich match with common keys used by player creation
+      const enriched = Object.assign({}, m);
+      // try to preserve helpful keys from video_index/process_range
+      enriched.video_path = m.video_path || m.path || m.file_path || m.filepath || null;
+      enriched.video_start_iso = m.video_start || m.video_start_iso || (m.start_date && m.start_time ? (m.start_date + 'T' + (m.start_time || '00:00:00')) : null);
+      enriched.overlap_start = m.overlap_start || m.overlap_start_iso || null;
+      enriched.overlap_end = m.overlap_end || m.overlap_end_iso || null;
+      enriched.offsets = m.offsets || m.offset || null;
+
+      // create player block(s) — in most cases it's a single video
+      details.appendChild(createVideoPlayer(enriched));
+
+      // append row + details
+      const block = document.createElement('div');
+      block.appendChild(row);
+      block.appendChild(details);
+      videoList.appendChild(block);
+
+      // toggle handler
+      right.querySelector('.toggle-details').addEventListener('click', (ev) => {
+        const btn = ev.currentTarget;
+        const isHidden = details.classList.contains('hidden');
+        details.classList.toggle('hidden', !isHidden);
+        btn.textContent = isHidden ? 'Hide ▼' : 'Show ▶';
+      });
+    });
+  }
 
   progressWrap.classList.remove('hidden');
 }
@@ -359,6 +553,8 @@ clearBtn.addEventListener('click', ()=>{
   audioCard.classList.add('hidden');
   statusMsg.textContent = '';
   batchStatus.textContent = '';
+  videoList.innerHTML = '';
+  videoSection.classList.add('hidden');
 });
 
 (function prefillFromQuery(){
