@@ -3,407 +3,369 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Vesper — Page 3 (Timestamp)</title>
+  <title>Vesper — Page 3 (Relative Timestamp)</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="common.js"></script>
+  <style>
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, "Roboto Mono", "Courier New", monospace; }
+    .small { font-size: 12px; }
+  </style>
 </head>
 <body class="bg-slate-50 min-h-screen">
   <header class="bg-white p-4 flex justify-between items-center shadow">
     <div>
       <a href="page1.html" class="text-sm text-slate-500">Page1</a>
       <a href="page2.html" class="ml-4 text-sm text-slate-500">Page2</a>
-      <span class="ml-4 font-semibold">Page3 - Timestamp</span>
+      <span class="ml-4 font-semibold">Page3 - Relative Timestamp</span>
     </div>
   </header>
 
-  <main class="p-6 max-w-6xl mx-auto">
+  <main class="p-6 max-w-5xl mx-auto">
     <div class="bg-white p-6 rounded shadow">
-      <h2 class="text-lg font-medium mb-3">Locate File & Preview Records</h2>
+      <h2 class="text-lg font-medium mb-3">Quick Input — FileName + Relative Start/End</h2>
 
-      <!-- Manual Record Entry -->
-      <div class="grid grid-cols-1 md:grid-cols-4 gap-3">
-        <input id="filename" placeholder="FileName (exact or prefix; optional)" class="p-2 border rounded" />
-        <input id="startDate" type="date" class="p-2 border rounded" />
-        <input id="startTime" placeholder="StartTime (MM:SS or HH:MM:SS)" class="p-2 border rounded" />
-        <input id="endDate" type="date" class="p-2 border rounded" />
+      <!-- Quick 3-field form -->
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <input id="filename" placeholder="FileName (exact or prefix)" class="p-2 border rounded" />
+        <input id="relStart" placeholder="Relative Start (MM:SS or HH:MM:SS)" class="p-2 border rounded" />
+        <input id="relEnd" placeholder="Relative End (MM:SS or HH:MM:SS)" class="p-2 border rounded" />
       </div>
-      <div class="grid grid-cols-1 md:grid-cols-2 gap-3 mt-3">
-        <input id="endTime" placeholder="EndTime (MM:SS or HH:MM:SS)" class="p-2 border rounded" />
-        <div class="flex gap-3">
-          <button id="addBtn" class="px-4 py-2 bg-indigo-600 text-white rounded">Add Record</button>
-          <button id="processAllBtn" class="px-4 py-2 bg-green-600 text-white rounded">Process All (queued)</button>
-          <button id="exportJobsBtn" class="px-4 py-2 bg-slate-100 text-slate-800 rounded">Export Jobs CSV</button>
+
+      <div class="mt-3 flex gap-3 items-center">
+        <button id="processBtn" class="px-4 py-2 bg-indigo-600 text-white rounded">Process</button>
+        <button id="clearBtn" class="px-4 py-2 bg-red-50 text-red-600 rounded">Clear Results</button>
+        <div id="statusMsg" class="text-sm text-slate-600 ml-4"></div>
+      </div>
+
+      <div id="progressWrap" class="mt-6 hidden">
+        <div id="logMsgs" class="text-xs text-slate-700 mb-3 mono"></div>
+
+        <!-- AUDIO PREVIEW CARD -->
+        <div id="audioCard" class="p-4 rounded border bg-white hidden">
+          <div class="flex justify-between items-center">
+            <div>
+              <div class="font-medium">Audio preview</div>
+              <div id="absTimes" class="text-xs text-slate-500">Absolute Start — Absolute End</div>
+            </div>
+            <div class="text-xs">
+              <label class="inline-flex items-center gap-2">
+                <input id="unlock" type="checkbox" />
+                <span>Unlock playback (allow full file)</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="mt-3">
+            <audio id="player" controls class="w-full bg-black/5 p-2 rounded"></audio>
+            <div class="flex items-center gap-2 mt-2">
+              <button id="playRangeBtn" class="px-3 py-1 rounded bg-slate-800 text-white text-sm">Play range</button>
+              <div id="audioRangeInfo" class="text-xs text-slate-500 mono"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- PREVIEWS (gps/imu/prox) -->
+        <!-- CHANGE: stack vertically (one under another) -->
+        <div id="previews" class="mt-4 flex flex-col gap-3"></div>
+      </div>
+
+      <hr class="my-6" />
+
+      <!-- Batch CSV upload -->
+      <div>
+        <div class="text-sm font-medium mb-2">Batch CSV (filename,relative_start,relative_end)</div>
+        <div class="flex gap-3 items-center">
+          <input type="file" id="csvFile" accept=".csv" class="p-2 border rounded" />
+          <button id="loadCsvBtn" class="px-4 py-2 bg-green-600 text-white rounded">Load CSV</button>
+          <div id="batchStatus" class="text-sm text-slate-600 ml-3"></div>
         </div>
       </div>
-
-      <!-- CSV Upload -->
-      <div class="mt-4 flex items-center gap-3">
-        <input type="file" id="csvFile" accept=".csv" class="p-2 border rounded" />
-        <button id="loadCsvBtn" class="px-4 py-2 bg-yellow-600 text-white rounded">Load CSV (as jobs)</button>
-        <div id="csvHint" class="text-xs text-slate-500 ml-4">CSV columns: FileName,StartDate,StartTime,EndDate,EndTime</div>
-      </div>
-
-      <div class="mt-4">
-        <div id="jobsSummary" class="text-sm text-slate-600">No jobs added</div>
-      </div>
-
-      <!-- Records Container -->
-      <div id="recordsContainer" class="space-y-4 mt-6"></div>
     </div>
   </main>
 
 <script>
-/* Page3 JS — uses pywebview API:
-   - start_process_time_range(payload) -> {ok:true, job_id}
-   - get_job_status(job_id) -> {ok, status, progress, messages, result}
-   - download_temp_file(temp_path) -> {ok, text}
-   - remove_temp_file(temp_path) -> {ok}
-*/
+/* --- Utilities --- */
+function parseOffsetToSeconds(s) {
+  if (!s) return NaN;
+  const parts = s.trim().split(':').map(x => parseInt(x,10));
+  if (parts.length === 2) return parts[0]*60 + parts[1];
+  if (parts.length === 3) return parts[0]*3600 + parts[1]*60 + parts[2];
+  return NaN;
+}
+function pad(n){ return String(n).padStart(2,'0'); }
+function formatHMSFromDate(d) {
+  if (!d) return '';
+  const y = d.getFullYear(), mo = pad(d.getMonth()+1), da = pad(d.getDate());
+  const hh = pad(d.getHours()), mm = pad(d.getMinutes()), ss = pad(d.getSeconds());
+  return `${y}-${mo}-${da} ${hh}:${mm}:${ss}`;
+}
+function fileUrlFromPath(path){
+  if (!path) return null;
+  const p = path.replace(/\\/g, '/');
+  return 'file:///' + encodeURI(p.replace(/^\/+/, ''));
+}
 
-function normalizeTimeInput(t) {
-  if (!t) return null;
-  const parts = t.trim().split(':');
-  if (parts.length === 2) {
-    // MM:SS
-    const mm = String(parseInt(parts[0],10)).padStart(2,'0');
-    const ss = String(parseInt(parts[1],10)).padStart(2,'0');
-    return `00:${mm}:${ss}`;
-  } else if (parts.length === 3) {
-    const hh = String(parseInt(parts[0],10)).padStart(2,'0');
-    const mm = String(parseInt(parts[1],10)).padStart(2,'0');
-    const ss = String(parseInt(parts[2],10)).padStart(2,'0');
-    return `${hh}:${mm}:${ss}`;
+/* --- API helpers (desktop compatibility) --- */
+async function startJob(payload){
+  if (window.pywebview && window.pywebview.api){
+    if (window.pywebview.api.start_process_time_range) {
+      return await window.pywebview.api.start_process_time_range(payload);
+    }
+    if (window.pywebview.api.start_job) {
+      return await window.pywebview.api.start_job(payload);
+    }
+    if (window.pywebview.api.startProcess) {
+      return await window.pywebview.api.startProcess(payload);
+    }
+    return { ok:false, reason:'No start API found' };
   } else {
-    return null;
+    return { ok:false, reason:'Desktop API not available' };
   }
 }
-
-function downloadTextAsFile(filename, text) {
-  const blob = new Blob([text], {type: 'text/csv;charset=utf-8;'});
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url; a.download = filename; document.body.appendChild(a); a.click();
-  setTimeout(()=>{ URL.revokeObjectURL(url); a.remove(); }, 1500);
-}
-
-/* jobList holds records that user added (manual + uploaded). Each job has local id, payload, status etc. */
-const jobList = [];
-
-function updateJobsSummary() {
-  const s = jobList.length === 0 ? 'No jobs added' : `${jobList.length} job(s) — ${jobList.filter(j=>j.status==='done').length} done`;
-  document.getElementById('jobsSummary').textContent = s;
-}
-
-/* UI helpers */
-function createJobCard(job) {
-  const card = document.createElement('div');
-  card.className = 'p-4 rounded shadow border bg-white';
-  card.id = `job-${job.id}`;
-
-  const hdr = document.createElement('div');
-  hdr.className = 'flex justify-between items-center';
-  hdr.innerHTML = `<div class="font-mono text-sm">File: ${escapeHtml(job.payload.filename || '')}</div>
-                   <div class="text-xs text-slate-500">Start: ${escapeHtml(job.payload.start_date+' '+job.payload.start_time)} End: ${escapeHtml(job.payload.end_date+' '+job.payload.end_time)}</div>`;
-  card.appendChild(hdr);
-
-  const statusLine = document.createElement('div');
-  statusLine.className = 'mt-2 text-sm text-slate-600';
-  statusLine.innerHTML = `<div id="status-${job.id}">Queued</div>
-    <div class="w-full bg-slate-100 mt-2 h-2 rounded"><div id="bar-${job.id}" class="h-2 bg-indigo-500 rounded" style="width:0%"></div></div>`;
-  card.appendChild(statusLine);
-
-  const actions = document.createElement('div');
-  actions.className = 'mt-3 flex gap-2';
-  const removeBtn = document.createElement('button');
-  removeBtn.className = 'px-2 py-1 bg-red-50 text-red-700 rounded text-sm'; removeBtn.textContent = 'Remove';
-  removeBtn.onclick = async () => {
-    // optional: remove temp files as well
-    if (job.result && job.result.gps && job.result.gps.temp_path) {
-      try { await window.pywebview.api.remove_temp_file(job.result.gps.temp_path); } catch(e){}
-    }
-    card.remove();
-    const idx = jobList.findIndex(j=>j.id===job.id);
-    if (idx>=0) jobList.splice(idx,1);
-    updateJobsSummary();
-  };
-  actions.appendChild(removeBtn);
-
-  const exportBtn = document.createElement('button');
-  exportBtn.className = 'px-2 py-1 bg-slate-100 text-slate-800 rounded text-sm'; exportBtn.textContent = 'Export job';
-  exportBtn.onclick = () => {
-    const csv = `FileName,StartDate,StartTime,EndDate,EndTime\n${(job.payload.filename||'')},${job.payload.start_date},${job.payload.start_time},${job.payload.end_date},${job.payload.end_time}\n`;
-    downloadTextAsFile(`job-${job.id}.csv`, csv);
-  };
-  actions.appendChild(exportBtn);
-
-  card.appendChild(actions);
-
-  // area for previews and download buttons
-  const resultsWrap = document.createElement('div'); resultsWrap.className = 'mt-3 space-y-2'; resultsWrap.id = `results-${job.id}`;
-  card.appendChild(resultsWrap);
-
-  document.getElementById('recordsContainer').appendChild(card);
-  updateJobsSummary();
-}
-
-/* Start a job: call pywebview API to start job and poll status */
-async function startJob(job) {
-  try {
-    const resp = await window.pywebview.api.start_process_time_range(job.payload);
-    if (!resp || !resp.job_id) {
-      setStatus(job.id, "error", "Failed to start job");
-      return;
-    }
-    job.job_id = resp.job_id;
-    job.status = 'running';
-    setStatus(job.id, "running", "Processing...");
-    pollJob(job);
-  } catch (e) {
-    setStatus(job.id, "error", "Start failed: "+e);
-  }
-}
-
-function setStatus(localId, status, text) {
-  const st = document.getElementById(`status-${localId}`);
-  if (st) st.textContent = `${text}`;
-  const bar = document.getElementById(`bar-${localId}`);
-  if (bar) {
-    if (status === 'running') bar.style.width = '10%';
-    else if (status === 'done') bar.style.width = '100%';
-    else if (status === 'error') { bar.style.width = '100%'; bar.style.background = '#ef4444'; }
-  }
-}
-
-async function pollJob(job) {
-  const poll = async () => {
-    const res = await window.pywebview.api.get_job_status(job.job_id);
-    if (!res || !res.ok) {
-      setStatus(job.id, 'error', 'Job status error');
-      job.status = 'error';
-      return;
-    }
-    const s = res.status;
-    const prog = res.progress || 0;
-    const msgs = res.messages || [];
-    const stEl = document.getElementById(`status-${job.id}`);
-    if (stEl && msgs.length) stEl.textContent = msgs[msgs.length-1];
-    const bar = document.getElementById(`bar-${job.id}`);
-    if (bar) bar.style.width = `${Math.max(5, prog)}%`;
-
-    if (s === 'running') {
-      setTimeout(poll, 600);
-    } else if (s === 'done') {
-      job.status = 'done';
-      job.result = res.result;
-      job.messages = res.messages;
-      setStatus(job.id, 'done', 'Completed');
-      showJobResult(job);
-    } else if (s === 'error') {
-      job.status = 'error';
-      setStatus(job.id, 'error', res.error || 'Error');
-    } else {
-      setTimeout(poll, 600);
-    }
-  };
-  poll();
-}
-
-/* showJobResult renders previews and download buttons */
-function showJobResult(job) {
-  const wrap = document.getElementById(`results-${job.id}`);
-  wrap.innerHTML = ''; // clear
-  if (!job.result) {
-    wrap.textContent = "No result";
+async function poll(jobId, onUpdate){
+  if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.get_job_status) {
+    onUpdate({ status:'error', error:'get_job_status API not available' });
     return;
   }
+  while (true) {
+    const res = await window.pywebview.api.get_job_status(jobId);
+    if (!res.ok) { onUpdate({status:'error', error:res.reason||'unknown'}); return; }
+    onUpdate(res);
+    if (res.status === 'done' || res.status === 'error') return;
+    await new Promise(r=>setTimeout(r, 800));
+  }
+}
 
-  // Audio
-  if (job.result.audio_match) {
-    const audioBox = document.createElement('div');
-    audioBox.innerHTML = `<div class="text-sm font-medium">Audio matched: ${escapeHtml(job.result.audio_match.path)}</div>`;
-    const audio = document.createElement('audio');
-    audio.controls = true;
-    audio.src = `file:///${job.result.audio_match.path}`;
-    audio.className = 'w-full mt-2';
-    audioBox.appendChild(audio);
+/* --- UI state --- */
+const jobOffsets = {};
+const jobAudioPaths = {};
+const onLockHandlers = {};
 
-    // If offsets provided
-    if (job.result.audio_match.offset_seconds) {
-      const os = job.result.audio_match.offset_seconds;
-      // Play region controls
-      const control = document.createElement('div'); control.className = 'mt-2 flex items-center gap-2 text-xs';
-      control.innerHTML = `<div>Play region from ${Math.max(0,Math.floor(os.start))}s to ${Math.max(0,Math.floor(os.end))}s</div>
-        <button class="px-2 py-1 bg-slate-100 rounded">Play region</button>`;
-      const playBtn = control.querySelector('button');
-      playBtn.onclick = () => {
-        audio.currentTime = Math.max(0, os.start);
-        const onTime = () => {
-          if (audio.currentTime >= os.end - 0.05) {
-            audio.pause();
-            audio.removeEventListener('timeupdate', onTime);
+/* --- Elements --- */
+const processBtn = document.getElementById('processBtn');
+const clearBtn = document.getElementById('clearBtn');
+const statusMsg = document.getElementById('statusMsg');
+const logMsgs = document.getElementById('logMsgs');
+const progressWrap = document.getElementById('progressWrap');
+const previews = document.getElementById('previews');
+const audioCard = document.getElementById('audioCard');
+const player = document.getElementById('player');
+const playRangeBtn = document.getElementById('playRangeBtn');
+const unlockCheckbox = document.getElementById('unlock');
+const audioRangeInfo = document.getElementById('audioRangeInfo');
+const absTimes = document.getElementById('absTimes');
+const csvFile = document.getElementById('csvFile');
+const loadCsvBtn = document.getElementById('loadCsvBtn');
+const batchStatus = document.getElementById('batchStatus');
+
+function showLog(text){
+  logMsgs.textContent = text;
+  progressWrap.classList.remove('hidden');
+}
+
+/* --- core: process single record --- */
+processBtn.addEventListener('click', async ()=>{
+  const fn = document.getElementById('filename').value.trim();
+  const rs = document.getElementById('relStart').value.trim();
+  const re = document.getElementById('relEnd').value.trim();
+  if (!fn || !rs || !re) return alert('Fill FileName, Relative Start and Relative End.');
+  const rsSec = parseOffsetToSeconds(rs);
+  const reSec = parseOffsetToSeconds(re);
+  if (isNaN(rsSec) || isNaN(reSec)) return alert('Relative times must be MM:SS or HH:MM:SS');
+  if (rsSec >= reSec) return alert('Relative Start must be less than Relative End.');
+
+  statusMsg.textContent = 'Starting...';
+  showLog('Sending job to backend...');
+  const payload = { filename: fn, relative_start: rs, relative_end: re };
+  const startResp = await startJob(payload);
+  if (!startResp.ok) {
+    alert('Start failed: ' + (startResp.reason || 'unknown'));
+    return;
+  }
+  const jobId = startResp.job_id || startResp.jobId || startResp.id;
+  jobOffsets[jobId] = { startSec: rsSec, endSec: reSec, relStart: rs, relEnd: re };
+  statusMsg.textContent = `Job queued: ${jobId}`;
+  showLog(`Job queued: ${jobId}\nPolling...`);
+  poll(jobId, (res) => handlePollUpdate(jobId, res));
+});
+
+/* --- Handle poll updates for a job --- */
+async function handlePollUpdate(jobId, res){
+  if (res.messages) showLog(res.messages.join('\n'));
+  statusMsg.innerText = `Status: ${res.status || 'unknown'} ${res.progress?('('+res.progress+'%)'):''}`;
+  if (res.status === 'done') {
+    if (res.result) {
+      renderResultForJob(jobId, res.result);
+    }
+  }
+  if (res.status === 'error') {
+    alert('Job error: ' + (res.error || 'Unknown'));
+  }
+}
+
+/* --- Render job result: preview cards and audio hookup --- */
+function renderResultForJob(jobId, result) {
+  showLog((result.messages || []).join('\n'));
+
+  // AUDIO
+  if (result.audio_match && result.audio_match.path) {
+    const audioPath = result.audio_match.path;
+    jobAudioPaths[jobId] = audioPath;
+    audioCard.classList.remove('hidden');
+    const url = fileUrlFromPath(audioPath);
+    player.src = url;
+
+    let absStartStr = '', absEndStr = '';
+    try {
+      let fileTsISO = result.audio_match.filename_timestamp;
+      let startSec = null, endSec = null;
+      if (jobOffsets[jobId]) {
+        startSec = jobOffsets[jobId].startSec;
+        endSec = jobOffsets[jobId].endSec;
+      } else if (result.audio_match.offset_seconds) {
+        startSec = result.audio_match.offset_seconds.start;
+        endSec = result.audio_match.offset_seconds.end;
+      }
+      if (fileTsISO && (startSec !== null && endSec !== null)) {
+        const base = new Date(fileTsISO);
+        const aStart = new Date(base.getTime() + (startSec*1000));
+        const aEnd = new Date(base.getTime() + (endSec*1000));
+        absStartStr = formatHMSFromDate(aStart);
+        absEndStr = formatHMSFromDate(aEnd);
+        absTimes.textContent = `Absolute Start: ${absStartStr}  —  Absolute End: ${absEndStr}`;
+      } else {
+        absTimes.textContent = `Absolute times not available (missing filename timestamp or offsets).`;
+      }
+
+      let startSecLocal = startSec, endSecLocal = endSec;
+      if (typeof startSecLocal !== 'number' || typeof endSecLocal !== 'number') {
+        audioRangeInfo.textContent = 'No relative offsets known for audio playback.';
+      } else {
+        audioRangeInfo.textContent = `Playing seconds: ${startSecLocal} → ${endSecLocal}`;
+      }
+
+      if (onLockHandlers[jobId]) {
+        try { player.removeEventListener('timeupdate', onLockHandlers[jobId]); } catch (e){}
+        onLockHandlers[jobId] = null;
+      }
+
+      const timeHandler = () => {
+        const lock = !document.getElementById('unlock').checked;
+        if (!lock) return;
+        if (isFinite(player.duration) && startSecLocal != null && endSecLocal != null) {
+          if (player.currentTime < startSecLocal) player.currentTime = startSecLocal;
+          if (player.currentTime >= endSecLocal - 0.05) {
+            player.pause();
           }
-        };
-        audio.addEventListener('timeupdate', onTime);
-        audio.play();
-      };
-      audioBox.appendChild(control);
-    }
-
-    wrap.appendChild(audioBox);
-  }
-
-  // For each of gps/imu/prox: show preview + download button
-  ["gps","imu","prox"].forEach(key => {
-    const part = job.result[key];
-    if (!part) return;
-    const box = document.createElement('div'); box.className = 'border rounded p-2 mt-2';
-    const hdr = document.createElement('div'); hdr.className = 'flex items-center justify-between';
-    hdr.innerHTML = `<div class="text-sm font-medium">${key.toUpperCase()} — ${part.rows} row(s)</div>`;
-    box.appendChild(hdr);
-
-    // preview
-    const pre = document.createElement('pre'); pre.className = 'text-xs overflow-auto max-h-40 mt-2 p-2 bg-slate-50 rounded';
-    pre.textContent = part.preview || '(no preview)';
-    box.appendChild(pre);
-
-    const actions = document.createElement('div'); actions.className = 'mt-2 flex gap-2';
-    const dlBtn = document.createElement('button'); dlBtn.className = 'px-2 py-1 bg-indigo-600 text-white rounded text-sm'; dlBtn.textContent = 'Download CSV';
-    dlBtn.onclick = async () => {
-  try {
-    // Ask Python to open a Save As dialog and copy the temp file to chosen location
-    if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.save_temp_file === 'function') {
-      const r = await window.pywebview.api.save_temp_file(part.temp_path);
-      if (r && r.ok) {
-        alert('Saved to: ' + r.dest);
-      } else {
-        if (r && r.reason && r.reason !== 'cancelled') alert('Save failed: ' + r.reason);
-        else if (r && r.reason === 'cancelled') { /* user cancelled */ }
-        else {
-          // fallback to reading file and client-side download
-          const resp = await window.pywebview.api.download_temp_file(part.temp_path);
-          if (resp && resp.ok) downloadTextAsFile((part.temp_path.split('/').pop()|| 'file.csv'), resp.text);
-          else alert('Failed to read temp file');
         }
-      }
-    } else {
-      // fallback: read file via API and download via blob
-      const resp = await window.pywebview.api.download_temp_file(part.temp_path);
-      if (resp && resp.ok) {
-        const fname = (part.temp_path.split("/").slice(-1)[0]) || `${key}.csv`;
-        downloadTextAsFile(fname, resp.text);
-      } else {
-        alert('Failed to read temp file');
-      }
+      };
+
+      onLockHandlers[jobId] = timeHandler;
+      player.addEventListener('timeupdate', timeHandler);
+
+      playRangeBtn.onclick = () => {
+        if (startSecLocal == null || endSecLocal == null) return alert('No relative offsets known for this audio.');
+        player.currentTime = startSecLocal;
+        player.play().catch(()=>{});
+      };
+
+      unlockCheckbox.onchange = () => {
+        if (unlockCheckbox.checked) {
+          player.removeEventListener('timeupdate', timeHandler);
+        } else {
+          player.addEventListener('timeupdate', timeHandler);
+        }
+      };
+
+      audioCard.scrollIntoView({behavior:'smooth'});
+    } catch (e){
+      console.warn('audio render err', e);
     }
-  } catch (e) {
-    console.error(e);
-    alert('Download failed: ' + e);
+  } else {
+    audioCard.classList.add('hidden');
   }
-};
 
-    actions.appendChild(dlBtn);
-
-    const deleteBtn = document.createElement('button'); deleteBtn.className='px-2 py-1 bg-red-50 text-red-700 rounded text-sm'; deleteBtn.textContent='Delete temp';
-    deleteBtn.onclick = async () => {
-      const r = await window.pywebview.api.remove_temp_file(part.temp_path);
-      if (r && r.ok) { alert('Deleted'); pre.textContent = '(deleted)'; }
-      else alert('Delete failed: ' + (r.reason||''));
-    };
-    actions.appendChild(deleteBtn);
-
-    box.appendChild(actions);
-    wrap.appendChild(box);
+  // Build preview cards (STACKED). Order preserved: gps -> imu -> prox (prox last).
+  previews.innerHTML = '';
+  ['gps','imu','prox'].forEach(k=>{
+    if (result[k]) {
+      const p = result[k];
+      const card = document.createElement('div');
+      // Ensure full width and vertical stacking
+      card.className = 'w-full p-3 border rounded bg-slate-50';
+      const title = document.createElement('div');
+      title.innerHTML = `<div class="font-medium">${k.toUpperCase()}</div><div class="text-xs text-slate-500">rows: ${p.rows}</div>`;
+      const pre = document.createElement('pre');
+      // CHANGE: larger bounded height and scroll (prevents pushing page down)
+      pre.className = 'mt-2 text-xs overflow-auto max-h-80 bg-white p-2 border mono';
+      pre.textContent = p.preview || '(no preview)';
+      const dlBtn = document.createElement('button');
+      dlBtn.className = 'mt-2 px-3 py-1 bg-slate-800 text-white rounded text-xs';
+      dlBtn.innerText = 'Download CSV';
+      dlBtn.onclick = async () => {
+        if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.save_temp_file){
+          return alert('Save API not available. Use the desktop app.');
+        }
+        const resp = await window.pywebview.api.save_temp_file(p.temp_path);
+        if (resp && resp.ok) alert('Saved to: ' + resp.dest);
+        else alert('Save cancelled or failed: ' + (resp.reason || 'unknown'));
+      };
+      card.appendChild(title);
+      card.appendChild(pre);
+      card.appendChild(dlBtn);
+      previews.appendChild(card);
+    }
   });
 
-  // messages
-  if (job.messages && job.messages.length) {
-    const mbox = document.createElement('div'); mbox.className = 'mt-2 text-xs text-slate-500';
-    mbox.textContent = job.messages.join(' | ');
-    wrap.appendChild(mbox);
-  }
+  progressWrap.classList.remove('hidden');
 }
 
-/* Handlers for adding jobs and loading CSVs */
-function addJobFromInputs() {
-  const filename = document.getElementById('filename').value.trim();
-  const start_date = document.getElementById('startDate').value;
-  const start_time = document.getElementById('startTime').value.trim();
-  const end_date = document.getElementById('endDate').value;
-  const end_time = document.getElementById('endTime').value.trim();
-  if (!(start_date && start_time && end_date && end_time)) {
-    alert('Fill Start/End date & time (FileName optional)');
-    return;
-  }
-  const st = normalizeTimeInput(start_time);
-  const et = normalizeTimeInput(end_time);
-  if (!st || !et) { alert('Invalid time format. Use MM:SS or HH:MM:SS'); return; }
-  const payload = { filename: filename, start_date: start_date, start_time: st, end_date: end_date, end_time: et };
-  const localId = String(Math.random()).slice(2,10);
-  const job = { id: localId, payload, status: 'queued', job_id: null, result: null, messages: [] };
-  jobList.push(job);
-  createJobCard(job);
-  // auto-start job
-  startJob(job);
-}
-
-document.getElementById('addBtn').addEventListener('click', addJobFromInputs);
-
-/* CSV Load: read file, parse rows, add jobs to list (not auto-start until Process All clicked) */
-document.getElementById('loadCsvBtn').addEventListener('click', async () => {
-  const fi = document.getElementById('csvFile');
-  if (!fi.files.length) return alert('Select CSV file');
-  const file = fi.files[0];
-  const text = await file.text();
+/* --- Batch CSV upload --- */
+loadCsvBtn.addEventListener('click', async ()=>{
+  if (!csvFile.files.length) return alert('Select a CSV file (filename,relative_start,relative_end).');
+  const text = await csvFile.files[0].text();
   const rows = parseCSV(text);
-  if (!rows || rows.length < 2) return alert('CSV empty or invalid');
-  const header = rows[0].map(h=>h.trim().toLowerCase());
-  const mapping = {};
-  // expected columns: filename,startdate,starttime,enddate,endtime
-  header.forEach((h,i)=> mapping[h] = i);
-  const getVal = (r, keys) => {
-    for (const k of keys) {
-      if (k in mapping) return r[mapping[k]] || '';
+  if (!rows || rows.length < 2) return alert('CSV empty or invalid (needs header + rows).');
+  batchStatus.textContent = 'Queueing...';
+  for (const [i, r] of rows.slice(1).entries()) {
+    const fn = (r[0] || '').trim();
+    const rs = (r[1] || '').trim();
+    const re = (r[2] || '').trim();
+    if (!fn || !rs || !re) continue;
+    batchStatus.textContent = `Starting ${i+1}/${rows.length-1}: ${fn}`;
+    const rsSec = parseOffsetToSeconds(rs), reSec = parseOffsetToSeconds(re);
+    if (isNaN(rsSec) || isNaN(reSec) || rsSec >= reSec) {
+      console.warn('Skipping bad row', r);
+      continue;
     }
-    return '';
-  };
-  rows.slice(1).forEach(r => {
-    const payload = {
-      filename: getVal(r, ['filename']),
-      start_date: getVal(r, ['startdate','start_date']),
-      start_time: getVal(r, ['starttime','start_time']),
-      end_date: getVal(r, ['enddate','end_date']),
-      end_time: getVal(r, ['endtime','end_time'])
-    };
-    const localId = String(Math.random()).slice(2,10);
-    const job = { id: localId, payload, status: 'queued', job_id: null, result: null, messages: [] };
-    jobList.push(job);
-    createJobCard(job);
-  });
-  updateJobsSummary();
-});
-
-/* Process All button: start jobs sequentially to avoid overload */
-document.getElementById('processAllBtn').addEventListener('click', async () => {
-  for (const job of jobList) {
-    if (job.status === 'queued') {
-      await startJob(job);
-      // small delay to avoid race
-      await new Promise(r=>setTimeout(r,200));
+    const payload = { filename: fn, relative_start: rs, relative_end: re };
+    const resp = await startJob(payload);
+    if (!resp.ok) {
+      console.warn('Job start failed for', fn, resp);
+      continue;
     }
+    const jobId = resp.job_id || resp.jobId || resp.id;
+    jobOffsets[jobId] = { startSec: rsSec, endSec: reSec, relStart: rs, relEnd: re };
+    poll(jobId, (res)=> handlePollUpdate(jobId, res));
+    await new Promise(r=>setTimeout(r, 350));
   }
+  batchStatus.textContent = 'Batch queued. Monitoring...';
 });
 
-/* Export jobList to CSV */
-document.getElementById('exportJobsBtn').addEventListener('click', () => {
-  let csv = 'FileName,StartDate,StartTime,EndDate,EndTime\n';
-  for (const j of jobList) {
-    csv += `${j.payload.filename||''},${j.payload.start_date||''},${j.payload.start_time||''},${j.payload.end_date||''},${j.payload.end_time||''}\n`;
-  }
-  downloadTextAsFile('jobs_export.csv', csv);
+/* --- Clear results button --- */
+clearBtn.addEventListener('click', ()=>{
+  logMsgs.textContent = '';
+  previews.innerHTML = '';
+  audioCard.classList.add('hidden');
+  statusMsg.textContent = '';
+  batchStatus.textContent = '';
 });
 
-/* On load: show saved jobs if any (we keep in-memory only for now) */
-updateJobsSummary();
+(function prefillFromQuery(){
+  const params = new URLSearchParams(location.search);
+  const q = params.get('file');
+  if (q) document.getElementById('filename').value = q;
+})();
 </script>
 </body>
 </html>

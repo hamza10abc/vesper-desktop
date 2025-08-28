@@ -17,9 +17,15 @@ def pick_catta_csv():
             return {"ok": False, "reason": "cancelled"}
         with open(file_path, "r", encoding="utf-8", errors="ignore") as fh:
             text = fh.read()
+
+        # 🔥 Save the path globally in config
+        from apis import utils
+        utils.set_catta_path(file_path)
+
         return {"ok": True, "name": os.path.basename(file_path), "path": file_path, "text": text}
     except Exception as e:
         return {"ok": False, "reason": str(e)}
+
 
 def select_data_folder():
     try:
